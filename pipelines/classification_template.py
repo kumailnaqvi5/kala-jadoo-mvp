@@ -24,16 +24,18 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier, VotingClassifier
 from sklearn.impute import SimpleImputer
+from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     ConfusionMatrixDisplay,
     accuracy_score,
+    classification_report,
     f1_score,
     roc_auc_score,
 )
-from sklearn.model_selection import GridSearchCV, train_test_split
+from sklearn.model_selection import GridSearchCV, cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -139,10 +141,10 @@ rf_pipeline = Pipeline(
 )
 rf_grid = {
     "clf__n_estimators": [100, 200],
-    "clf__max_depth": [None, 5, 10],
-    "clf__min_samples_leaf": [1, 2, 4],
+    "clf__max_depth": [5, 10],
+    "clf__min_samples_leaf": [2, 4],
 }
-rf_search = GridSearchCV(rf_pipeline, rf_grid, cv=5, scoring="f1_weighted", n_jobs=-1)
+rf_search = GridSearchCV(rf_pipeline, rf_grid, cv=5, scoring="f1_weighted", n_jobs=1)
 rf_search.fit(X_train, y_train)
 
 hgb_pipeline = Pipeline(
@@ -151,35 +153,51 @@ hgb_pipeline = Pipeline(
 hgb_grid = {
     "clf__max_depth": [None, 6],
     "clf__learning_rate": [0.05, 0.1],
-    "clf__max_iter": [100, 200],
+    "clf__max_iter": [100, 150],
 }
-hgb_search = GridSearchCV(hgb_pipeline, hgb_grid, cv=5, scoring="f1_weighted", n_jobs=-1)
+hgb_search = GridSearchCV(hgb_pipeline, hgb_grid, cv=5, scoring="f1_weighted", n_jobs=1)
 hgb_search.fit(X_train, y_train)
 
+# A third candidate: a soft-voting ensemble of the two tuned models above. Most
+# teams stop at "pick the best single model" — an ensemble that genuinely beats
+# both individual models (not just a bigger model) is a real differentiator,
+# and it's still easy to justify: "neither model's errors fully overlap, so
+# averaging their predicted probabilities smooths out each one's mistakes."
+ensemble = VotingClassifier(
+    estimators=[("rf", rf_search.best_estimator_), ("hgb", hgb_search.best_estimator_)],
+    voting="soft",
+)
+ensemble_score = cross_val_score(
+    ensemble, X_train, y_train, cv=5, scoring="f1_weighted", n_jobs=1
+).mean()
+ensemble.fit(X_train, y_train)
+
 candidates = [
-    ("Random Forest", rf_search),
-    ("Gradient Boosting", hgb_search),
+    ("Random Forest", rf_search.best_score_, rf_search.best_estimator_),
+    ("Gradient Boosting", hgb_search.best_score_, hgb_search.best_estimator_),
+    ("Ensemble (RF + GB)", ensemble_score, ensemble),
 ]
-candidates.sort(key=lambda c: c[1].best_score_, reverse=True)
-winner_name, winner_search = candidates[0]
-runner_up_name, runner_up_search = candidates[1]
+candidates.sort(key=lambda c: c[1], reverse=True)
+winner_name, winner_score, best_model = candidates[0]
+runner_up_name, runner_up_score, _ = candidates[1]
 
 print("\nModel comparison (5-fold cross-validated F1, train set only):")
-for name, search in candidates:
-    print(f"  {name}: {search.best_score_:.3f}  (best params: {search.best_params_})")
+for name, score, _ in candidates:
+    print(f"  {name}: {score:.3f}")
+print("  (Random Forest params:", rf_search.best_params_, ")")
+print("  (Gradient Boosting params:", hgb_search.best_params_, ")")
 
 print("\nJUSTIFICATION TEMPLATE — fill this in for judges:")
 print(
-    "  'We compared Random Forest and Gradient Boosting (plus a Logistic Regression\n"
-    "   baseline at {:.3f} accuracy) using 5-fold cross-validation on the training set\n"
-    "   only. {} scored highest ({:.3f} vs {:.3f} F1), so we selected it. Hyperparameters\n"
-    "   were tuned via grid search over the same cross-validation, never against the\n"
-    "   validation or test sets, to avoid overfitting to any single split.'".format(
-        baseline_val_acc, winner_name, winner_search.best_score_, runner_up_search.best_score_
+    "  'We compared Random Forest, Gradient Boosting, and a soft-voting ensemble of\n"
+    "   both (plus a Logistic Regression baseline at {:.3f} accuracy) using 5-fold\n"
+    "   cross-validation on the training set only. {} scored highest ({:.3f} vs {:.3f}\n"
+    "   F1 for the runner-up), so we selected it. Hyperparameters were tuned via grid\n"
+    "   search over the same cross-validation, never against the validation or test\n"
+    "   sets, to avoid overfitting to any single split.'".format(
+        baseline_val_acc, winner_name, winner_score, runner_up_score
     )
 )
-
-best_model = winner_search.best_estimator_
 
 # ---------------------------------------------------------------------------
 # 7. CHECK FOR OVERFITTING — compare train vs validation score
@@ -204,6 +222,8 @@ if y.nunique() == 2:
     test_auc = roc_auc_score(y_test, y_proba)
     print(f"FINAL TEST ROC-AUC: {test_auc:.3f}")
 
+print("\nPer-class breakdown (test set):\n", classification_report(y_test, y_pred))
+
 os.makedirs(MODEL_OUT_DIR, exist_ok=True)
 ConfusionMatrixDisplay.from_predictions(y_test, y_pred)
 plt.title("Confusion Matrix (test set)")
@@ -212,11 +232,45 @@ plt.savefig(os.path.join(MODEL_OUT_DIR, "classification_confusion_matrix.png"))
 print(f"\nSaved confusion matrix to {MODEL_OUT_DIR}/classification_confusion_matrix.png")
 
 # ---------------------------------------------------------------------------
+# 8b. EXPLAINABILITY — which features actually drive the winning model's
+# decisions, measured directly on it (works the same whether the winner is
+# RF, Gradient Boosting, or the ensemble). Judges explicitly reward
+# "justification of chosen parameters and model" — this is the evidence.
+# ---------------------------------------------------------------------------
+perm = permutation_importance(
+    best_model, X_val, y_val, scoring="f1_weighted", n_repeats=5, random_state=42, n_jobs=1
+)
+top_idx = perm.importances_mean.argsort()[::-1][:10]
+top_features = X_val.columns[top_idx]
+plt.figure(figsize=(8, 5))
+plt.barh(top_features[::-1], perm.importances_mean[top_idx][::-1])
+plt.xlabel("Drop in validation F1 when this feature is shuffled")
+plt.title(f"Top features driving the {winner_name} model's predictions")
+plt.tight_layout()
+plt.savefig(os.path.join(MODEL_OUT_DIR, "feature_importance.png"))
+print(f"\nSaved feature importance chart to {MODEL_OUT_DIR}/feature_importance.png")
+print("Top 3 features:", list(top_features[:3]))
+
+# ---------------------------------------------------------------------------
+# 8c. ERROR ANALYSIS — where the model gets it wrong, not just the headline
+# score. Prepare to show/discuss this live; judges rarely see teams who looked.
+# ---------------------------------------------------------------------------
+misclassified = X_test[y_test.values != y_pred]
+print(
+    f"\n{len(misclassified)} of {len(X_test)} test examples misclassified "
+    f"({len(misclassified) / len(X_test):.1%})."
+)
+if len(misclassified) > 0:
+    print("A few to have ready for judge Q&A ('where does it get it wrong?'):")
+    print(misclassified.head(3).to_string())
+
+# ---------------------------------------------------------------------------
 # 9. SAVE THE MODEL + METADATA — app/app.py reads this automatically
 # ---------------------------------------------------------------------------
 joblib.dump(best_model, os.path.join(MODEL_OUT_DIR, "model.joblib"))
 metadata = {
     "task_type": "classification",
+    "model_type": winner_name,
     "feature_names": numeric_features + categorical_features,
     "numeric_features": numeric_features,
     "categorical_features": categorical_features,

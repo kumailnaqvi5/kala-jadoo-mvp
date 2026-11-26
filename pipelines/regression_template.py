@@ -16,14 +16,19 @@ import json
 import os
 
 import joblib
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor, VotingRegressor
 from sklearn.impute import SimpleImputer
+from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_squared_error, r2_score
-from sklearn.model_selection import GridSearchCV, train_test_split
+from sklearn.model_selection import GridSearchCV, cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -117,10 +122,10 @@ print(f"\nBaseline (Linear Regression) validation R2: {baseline_val_r2:.3f}")
 rf_pipeline = Pipeline([("prep", preprocessor), ("reg", RandomForestRegressor(random_state=42))])
 rf_grid = {
     "reg__n_estimators": [100, 200],
-    "reg__max_depth": [None, 5, 10],
-    "reg__min_samples_leaf": [1, 2, 4],
+    "reg__max_depth": [5, 10],
+    "reg__min_samples_leaf": [2, 4],
 }
-rf_search = GridSearchCV(rf_pipeline, rf_grid, cv=5, scoring="r2", n_jobs=-1)
+rf_search = GridSearchCV(rf_pipeline, rf_grid, cv=5, scoring="r2", n_jobs=1)
 rf_search.fit(X_train, y_train)
 
 hgb_pipeline = Pipeline(
@@ -129,35 +134,47 @@ hgb_pipeline = Pipeline(
 hgb_grid = {
     "reg__max_depth": [None, 6],
     "reg__learning_rate": [0.05, 0.1],
-    "reg__max_iter": [100, 200],
+    "reg__max_iter": [100, 150],
 }
-hgb_search = GridSearchCV(hgb_pipeline, hgb_grid, cv=5, scoring="r2", n_jobs=-1)
+hgb_search = GridSearchCV(hgb_pipeline, hgb_grid, cv=5, scoring="r2", n_jobs=1)
 hgb_search.fit(X_train, y_train)
 
+# A third candidate: an averaging ensemble of the two tuned models above. Most
+# teams stop at "pick the best single model" — an ensemble that genuinely beats
+# both individual models (not just a bigger model) is a real differentiator,
+# and it's still easy to justify: averaging smooths out each model's mistakes.
+ensemble = VotingRegressor(
+    estimators=[("rf", rf_search.best_estimator_), ("hgb", hgb_search.best_estimator_)]
+)
+ensemble_score = cross_val_score(ensemble, X_train, y_train, cv=5, scoring="r2", n_jobs=1).mean()
+ensemble.fit(X_train, y_train)
+
 candidates = [
-    ("Random Forest", rf_search),
-    ("Gradient Boosting", hgb_search),
+    ("Random Forest", rf_search.best_score_, rf_search.best_estimator_),
+    ("Gradient Boosting", hgb_search.best_score_, hgb_search.best_estimator_),
+    ("Ensemble (RF + GB)", ensemble_score, ensemble),
 ]
-candidates.sort(key=lambda c: c[1].best_score_, reverse=True)
-winner_name, winner_search = candidates[0]
-runner_up_name, runner_up_search = candidates[1]
+candidates.sort(key=lambda c: c[1], reverse=True)
+winner_name, winner_score, best_model = candidates[0]
+runner_up_name, runner_up_score, _ = candidates[1]
 
 print("\nModel comparison (5-fold cross-validated R2, train set only):")
-for name, search in candidates:
-    print(f"  {name}: {search.best_score_:.3f}  (best params: {search.best_params_})")
+for name, score, _ in candidates:
+    print(f"  {name}: {score:.3f}")
+print("  (Random Forest params:", rf_search.best_params_, ")")
+print("  (Gradient Boosting params:", hgb_search.best_params_, ")")
 
 print("\nJUSTIFICATION TEMPLATE — fill this in for judges:")
 print(
-    "  'We compared Random Forest and Gradient Boosting (plus a Linear Regression\n"
-    "   baseline at {:.3f} R2) using 5-fold cross-validation on the training set only.\n"
-    "   {} scored highest ({:.3f} vs {:.3f} R2), so we selected it. Hyperparameters were\n"
-    "   tuned via grid search over the same cross-validation, never against the\n"
-    "   validation or test sets, to avoid overfitting to any single split.'".format(
-        baseline_val_r2, winner_name, winner_search.best_score_, runner_up_search.best_score_
+    "  'We compared Random Forest, Gradient Boosting, and an averaging ensemble of\n"
+    "   both (plus a Linear Regression baseline at {:.3f} R2) using 5-fold\n"
+    "   cross-validation on the training set only. {} scored highest ({:.3f} vs {:.3f}\n"
+    "   R2 for the runner-up), so we selected it. Hyperparameters were tuned via grid\n"
+    "   search over the same cross-validation, never against the validation or test\n"
+    "   sets, to avoid overfitting to any single split.'".format(
+        baseline_val_r2, winner_name, winner_score, runner_up_score
     )
 )
-
-best_model = winner_search.best_estimator_
 
 # ---------------------------------------------------------------------------
 # 7. CHECK FOR OVERFITTING — compare train vs validation error
@@ -179,13 +196,58 @@ print(f"\nFINAL TEST MSE: {test_mse:.3f}")
 print(f"FINAL TEST RMSE: {test_rmse:.3f}")
 print(f"FINAL TEST R2: {test_r2:.3f}")
 
+os.makedirs(MODEL_OUT_DIR, exist_ok=True)
+
+# ---------------------------------------------------------------------------
+# 8b. EXPLAINABILITY — which features actually drive the winning model's
+# predictions, measured directly on it (works the same whether the winner is
+# RF, Gradient Boosting, or the ensemble). Judges explicitly reward
+# "justification of chosen parameters and model" — this is the evidence.
+# ---------------------------------------------------------------------------
+perm = permutation_importance(
+    best_model, X_val, y_val, scoring="r2", n_repeats=5, random_state=42, n_jobs=1
+)
+top_idx = perm.importances_mean.argsort()[::-1][:10]
+top_features = X_val.columns[top_idx]
+plt.figure(figsize=(8, 5))
+plt.barh(top_features[::-1], perm.importances_mean[top_idx][::-1])
+plt.xlabel("Drop in validation R2 when this feature is shuffled")
+plt.title(f"Top features driving the {winner_name} model's predictions")
+plt.tight_layout()
+plt.savefig(os.path.join(MODEL_OUT_DIR, "feature_importance.png"))
+print(f"\nSaved feature importance chart to {MODEL_OUT_DIR}/feature_importance.png")
+print("Top 3 features:", list(top_features[:3]))
+
+# ---------------------------------------------------------------------------
+# 8c. ERROR ANALYSIS — where the model gets it wrong, not just the headline
+# score. Prepare to show/discuss this live; judges rarely see teams who looked.
+# ---------------------------------------------------------------------------
+residuals = y_test.values - y_pred
+plt.figure(figsize=(7, 5))
+plt.scatter(y_pred, residuals, alpha=0.6)
+plt.axhline(0, color="black", linewidth=1)
+plt.xlabel("Predicted")
+plt.ylabel("Residual (actual - predicted)")
+plt.title("Residuals vs predicted (test set)")
+plt.tight_layout()
+plt.savefig(os.path.join(MODEL_OUT_DIR, "residuals.png"))
+print(f"Saved residual plot to {MODEL_OUT_DIR}/residuals.png")
+
+worst_idx = np.argsort(-np.abs(residuals))[:3]
+print("\nLargest-error examples to have ready for judge Q&A ('where does it get it wrong?'):")
+print(
+    X_test.iloc[worst_idx]
+    .assign(actual=y_test.values[worst_idx], predicted=y_pred[worst_idx], error=residuals[worst_idx])
+    .to_string()
+)
+
 # ---------------------------------------------------------------------------
 # 9. SAVE THE MODEL + METADATA — app/app.py reads this automatically
 # ---------------------------------------------------------------------------
-os.makedirs(MODEL_OUT_DIR, exist_ok=True)
 joblib.dump(best_model, os.path.join(MODEL_OUT_DIR, "model.joblib"))
 metadata = {
     "task_type": "regression",
+    "model_type": winner_name,
     "feature_names": numeric_features + categorical_features,
     "numeric_features": numeric_features,
     "categorical_features": categorical_features,
