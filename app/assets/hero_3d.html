@@ -1,0 +1,108 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #05070d; }
+  #hero { position: absolute; inset: 0; }
+  #label {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    text-align: center; font-family: 'Space Grotesk', sans-serif; pointer-events: none;
+    opacity: 0; animation: fadeIn 1.4s ease-out 0.3s forwards;
+  }
+  #label .team {
+    font-size: 12px; letter-spacing: 5px; color: #22d3ee; font-weight: 500;
+    text-transform: uppercase;
+  }
+  #label .uni {
+    font-size: clamp(24px, 4vw, 36px); letter-spacing: 3px; font-weight: 700; margin-top: 6px;
+    background: linear-gradient(90deg, #8b5cf6, #ec4899 50%, #22d3ee);
+    -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  #label .line {
+    width: 40px; height: 2px; margin: 14px auto 0; opacity: 0.9;
+    background: linear-gradient(90deg, #8b5cf6, #ec4899, #22d3ee);
+  }
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translate(-50%, -46%); }
+    to   { opacity: 1; transform: translate(-50%, -50%); }
+  }
+  /* CSS-only fallback: used when WebGL isn't available, or if Vanta/Three fail
+     to load/init for any reason — never leaves a plain black box. */
+  #hero.fallback {
+    background: linear-gradient(-45deg, #05070d, #2a1240, #05070d, #0d1f33);
+    background-size: 400% 400%;
+    animation: gradientShift 10s ease infinite;
+  }
+  @keyframes gradientShift {
+    0% { background-position: 0% 50%; }
+    50% { background-position: 100% 50%; }
+    100% { background-position: 0% 50%; }
+  }
+</style>
+</head>
+<body>
+<div id="hero"></div>
+<div id="label">
+  <div class="team">Kala Jadoo Developers</div>
+  <div class="uni">UET LAHORE</div>
+  <div class="line"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.134.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/vanta@0.5.24/dist/vanta.net.min.js"></script>
+<script>
+(function () {
+  function hasWebGL() {
+    try {
+      var canvas = document.createElement('canvas');
+      return !!(window.WebGLRenderingContext &&
+        (canvas.getContext('webgl') || canvas.getContext('experimental-webgl')));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function useFallback() {
+    document.getElementById('hero').classList.add('fallback');
+  }
+
+  // Guard every way this can fail on an unknown laptop: no WebGL, libraries
+  // didn't load from the CDN, or Vanta throws during init — always fall back
+  // to a plain animated gradient rather than a broken/blank box.
+  if (!hasWebGL() || typeof THREE === 'undefined' || typeof VANTA === 'undefined') {
+    useFallback();
+  } else {
+    try {
+      var effect = VANTA.NET({
+        el: "#hero",
+        THREE: THREE,
+        mouseControls: true,
+        touchControls: true,
+        gyroControls: false,
+        minHeight: 200.00,
+        minWidth: 200.00,
+        scale: 1.0,
+        scaleMobile: 1.0,
+        color: 0x8b5cf6,
+        backgroundColor: 0x05070d,
+        points: 9.0,
+        maxDistance: 22.0,
+        spacing: 16.0,
+        showDots: false
+      });
+
+      document.addEventListener('visibilitychange', function () {
+        if (!effect) return;
+        if (document.hidden) {
+          effect.setOptions({ forceAnimate: false });
+        }
+      });
+    } catch (e) {
+      useFallback();
+    }
+  }
+})();
+</script>
+</body>
+</html>
