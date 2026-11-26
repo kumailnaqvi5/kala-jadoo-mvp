@@ -19,7 +19,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_squared_error, r2_score
@@ -46,8 +46,21 @@ print("\nTarget summary:\n", df[TARGET_COLUMN].describe())
 X = df.drop(columns=[TARGET_COLUMN])
 y = df[TARGET_COLUMN]
 
+# Detect date-like text columns and convert them to a plain number (days since
+# the earliest date) instead of letting them fall through to one-hot encoding,
+# which would treat every unique date as its own category.
+for col in X.select_dtypes(exclude="number").columns:
+    parsed = pd.to_datetime(X[col], errors="coerce", format="mixed")
+    if parsed.notna().mean() > 0.9:
+        print(f"Treating '{col}' as a date column (converting to days-since-earliest).")
+        X[col] = (parsed - parsed.min()).dt.days
+
 numeric_features = X.select_dtypes(include="number").columns.tolist()
 categorical_features = X.select_dtypes(exclude="number").columns.tolist()
+
+# Cap one-hot encoding for any single very high-cardinality text column — left
+# uncapped, it would explode into hundreds of useless columns.
+HIGH_CARDINALITY_LIMIT = 15
 
 # ---------------------------------------------------------------------------
 # 3. TRAIN / VALIDATION / TEST SPLIT (test is touched only once, at the end)
@@ -73,7 +86,14 @@ preprocessor = ColumnTransformer(
             Pipeline(
                 [
                     ("impute", SimpleImputer(strategy="most_frequent")),
-                    ("onehot", OneHotEncoder(handle_unknown="ignore")),
+                    (
+                        "onehot",
+                        OneHotEncoder(
+                            handle_unknown="ignore",
+                            max_categories=HIGH_CARDINALITY_LIMIT,
+                            sparse_output=False,
+                        ),
+                    ),
                 ]
             ),
             categorical_features,
@@ -90,27 +110,54 @@ baseline_val_r2 = r2_score(y_val, baseline.predict(X_val))
 print(f"\nBaseline (Linear Regression) validation R2: {baseline_val_r2:.3f}")
 
 # ---------------------------------------------------------------------------
-# 6. STRONGER MODEL + HYPERPARAMETER TUNING (tuned on TRAIN via cross-validation)
+# 6. TWO STRONGER CANDIDATES + HYPERPARAMETER TUNING (tuned on TRAIN via
+#    cross-validation) — compared against each other so the final pick is a
+#    genuine comparison, not just "the default choice".
 # ---------------------------------------------------------------------------
 rf_pipeline = Pipeline([("prep", preprocessor), ("reg", RandomForestRegressor(random_state=42))])
-param_grid = {
+rf_grid = {
     "reg__n_estimators": [100, 200],
     "reg__max_depth": [None, 5, 10],
     "reg__min_samples_leaf": [1, 2, 4],
 }
-search = GridSearchCV(rf_pipeline, param_grid, cv=5, scoring="r2", n_jobs=-1)
-search.fit(X_train, y_train)
-print("\nBest hyperparameters found:", search.best_params_)
-print("JUSTIFICATION TEMPLATE — fill this in for judges:")
+rf_search = GridSearchCV(rf_pipeline, rf_grid, cv=5, scoring="r2", n_jobs=-1)
+rf_search.fit(X_train, y_train)
+
+hgb_pipeline = Pipeline(
+    [("prep", preprocessor), ("reg", HistGradientBoostingRegressor(random_state=42))]
+)
+hgb_grid = {
+    "reg__max_depth": [None, 6],
+    "reg__learning_rate": [0.05, 0.1],
+    "reg__max_iter": [100, 200],
+}
+hgb_search = GridSearchCV(hgb_pipeline, hgb_grid, cv=5, scoring="r2", n_jobs=-1)
+hgb_search.fit(X_train, y_train)
+
+candidates = [
+    ("Random Forest", rf_search),
+    ("Gradient Boosting", hgb_search),
+]
+candidates.sort(key=lambda c: c[1].best_score_, reverse=True)
+winner_name, winner_search = candidates[0]
+runner_up_name, runner_up_search = candidates[1]
+
+print("\nModel comparison (5-fold cross-validated R2, train set only):")
+for name, search in candidates:
+    print(f"  {name}: {search.best_score_:.3f}  (best params: {search.best_params_})")
+
+print("\nJUSTIFICATION TEMPLATE — fill this in for judges:")
 print(
-    "  'We chose Random Forest over Linear Regression because it scored higher on\n"
-    "   validation R2 ({:.3f} vs {:.3f}) and can capture non-linear relationships in the\n"
-    "   data. We tuned n_estimators/max_depth/min_samples_leaf via 5-fold cross-validation\n"
-    "   on the training set only, picking the combination with the best R2, to avoid\n"
-    "   overfitting to any single split.'".format(search.best_score_, baseline_val_r2)
+    "  'We compared Random Forest and Gradient Boosting (plus a Linear Regression\n"
+    "   baseline at {:.3f} R2) using 5-fold cross-validation on the training set only.\n"
+    "   {} scored highest ({:.3f} vs {:.3f} R2), so we selected it. Hyperparameters were\n"
+    "   tuned via grid search over the same cross-validation, never against the\n"
+    "   validation or test sets, to avoid overfitting to any single split.'".format(
+        baseline_val_r2, winner_name, winner_search.best_score_, runner_up_search.best_score_
+    )
 )
 
-best_model = search.best_estimator_
+best_model = winner_search.best_estimator_
 
 # ---------------------------------------------------------------------------
 # 7. CHECK FOR OVERFITTING — compare train vs validation error

@@ -24,7 +24,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
@@ -56,8 +56,22 @@ print("\nClass balance:\n", df[TARGET_COLUMN].value_counts(normalize=True))
 X = df.drop(columns=[TARGET_COLUMN])
 y = df[TARGET_COLUMN]
 
+# Detect date-like text columns (e.g. "2024-01-15") and convert them to a plain
+# number (days since the earliest date) instead of letting them fall through to
+# one-hot encoding, which would treat every unique date as its own category.
+for col in X.select_dtypes(exclude="number").columns:
+    parsed = pd.to_datetime(X[col], errors="coerce", format="mixed")
+    if parsed.notna().mean() > 0.9:
+        print(f"Treating '{col}' as a date column (converting to days-since-earliest).")
+        X[col] = (parsed - parsed.min()).dt.days
+
 numeric_features = X.select_dtypes(include="number").columns.tolist()
 categorical_features = X.select_dtypes(exclude="number").columns.tolist()
+
+# Cap one-hot encoding for any single very high-cardinality text column (e.g. a
+# free-text or near-unique ID-like field) — left uncapped, it would explode into
+# hundreds of useless columns and risk both memory issues and overfitting.
+HIGH_CARDINALITY_LIMIT = 15
 
 # ---------------------------------------------------------------------------
 # 3. TRAIN / VALIDATION / TEST SPLIT (test is touched only once, at the end)
@@ -87,7 +101,14 @@ preprocessor = ColumnTransformer(
             Pipeline(
                 [
                     ("impute", SimpleImputer(strategy="most_frequent")),
-                    ("onehot", OneHotEncoder(handle_unknown="ignore")),
+                    (
+                        "onehot",
+                        OneHotEncoder(
+                            handle_unknown="ignore",
+                            max_categories=HIGH_CARDINALITY_LIMIT,
+                            sparse_output=False,
+                        ),
+                    ),
                 ]
             ),
             categorical_features,
@@ -97,37 +118,68 @@ preprocessor = ColumnTransformer(
 
 # ---------------------------------------------------------------------------
 # 5. BASELINE MODEL — simple, fast, easy to explain to judges
+# class_weight="balanced" matters if the real dataset's classes are uneven
+# (e.g. 90% "no" / 10% "yes") — without it, accuracy can look good while the
+# model just predicts the majority class every time.
 # ---------------------------------------------------------------------------
-baseline = Pipeline([("prep", preprocessor), ("clf", LogisticRegression(max_iter=1000))])
+baseline = Pipeline(
+    [("prep", preprocessor), ("clf", LogisticRegression(max_iter=1000, class_weight="balanced"))]
+)
 baseline.fit(X_train, y_train)
 baseline_val_acc = accuracy_score(y_val, baseline.predict(X_val))
 print(f"\nBaseline (Logistic Regression) validation accuracy: {baseline_val_acc:.3f}")
 
 # ---------------------------------------------------------------------------
-# 6. STRONGER MODEL + HYPERPARAMETER TUNING (tuned on TRAIN via cross-validation,
-#    never on the test set)
+# 6. TWO STRONGER CANDIDATES + HYPERPARAMETER TUNING (tuned on TRAIN via
+#    cross-validation, never on the test set) — compared against each other so
+#    the final pick is a genuine comparison, not just "the default choice".
 # ---------------------------------------------------------------------------
-rf_pipeline = Pipeline([("prep", preprocessor), ("clf", RandomForestClassifier(random_state=42))])
-param_grid = {
+rf_pipeline = Pipeline(
+    [("prep", preprocessor), ("clf", RandomForestClassifier(random_state=42, class_weight="balanced"))]
+)
+rf_grid = {
     "clf__n_estimators": [100, 200],
     "clf__max_depth": [None, 5, 10],
     "clf__min_samples_leaf": [1, 2, 4],
 }
-search = GridSearchCV(rf_pipeline, param_grid, cv=5, scoring="f1_weighted", n_jobs=-1)
-search.fit(X_train, y_train)
-print("\nBest hyperparameters found:", search.best_params_)
-print("JUSTIFICATION TEMPLATE — fill this in for judges:")
+rf_search = GridSearchCV(rf_pipeline, rf_grid, cv=5, scoring="f1_weighted", n_jobs=-1)
+rf_search.fit(X_train, y_train)
+
+hgb_pipeline = Pipeline(
+    [("prep", preprocessor), ("clf", HistGradientBoostingClassifier(random_state=42, class_weight="balanced"))]
+)
+hgb_grid = {
+    "clf__max_depth": [None, 6],
+    "clf__learning_rate": [0.05, 0.1],
+    "clf__max_iter": [100, 200],
+}
+hgb_search = GridSearchCV(hgb_pipeline, hgb_grid, cv=5, scoring="f1_weighted", n_jobs=-1)
+hgb_search.fit(X_train, y_train)
+
+candidates = [
+    ("Random Forest", rf_search),
+    ("Gradient Boosting", hgb_search),
+]
+candidates.sort(key=lambda c: c[1].best_score_, reverse=True)
+winner_name, winner_search = candidates[0]
+runner_up_name, runner_up_search = candidates[1]
+
+print("\nModel comparison (5-fold cross-validated F1, train set only):")
+for name, search in candidates:
+    print(f"  {name}: {search.best_score_:.3f}  (best params: {search.best_params_})")
+
+print("\nJUSTIFICATION TEMPLATE — fill this in for judges:")
 print(
-    "  'We chose Random Forest over Logistic Regression because it scored higher on\n"
-    "   validation F1 ({:.3f} vs {:.3f}) and can capture non-linear relationships in the\n"
-    "   data. We tuned n_estimators/max_depth/min_samples_leaf via 5-fold cross-validation\n"
-    "   on the training set only, picking the combination with the best F1, to avoid\n"
-    "   overfitting to any single split.'".format(
-        search.best_score_, baseline_val_acc
+    "  'We compared Random Forest and Gradient Boosting (plus a Logistic Regression\n"
+    "   baseline at {:.3f} accuracy) using 5-fold cross-validation on the training set\n"
+    "   only. {} scored highest ({:.3f} vs {:.3f} F1), so we selected it. Hyperparameters\n"
+    "   were tuned via grid search over the same cross-validation, never against the\n"
+    "   validation or test sets, to avoid overfitting to any single split.'".format(
+        baseline_val_acc, winner_name, winner_search.best_score_, runner_up_search.best_score_
     )
 )
 
-best_model = search.best_estimator_
+best_model = winner_search.best_estimator_
 
 # ---------------------------------------------------------------------------
 # 7. CHECK FOR OVERFITTING — compare train vs validation score
