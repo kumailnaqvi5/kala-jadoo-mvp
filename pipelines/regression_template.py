@@ -32,6 +32,8 @@ from sklearn.model_selection import GridSearchCV, cross_val_score, train_test_sp
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from log_experiment import log_experiment
+
 # ---------------------------------------------------------------------------
 # 1. SETTINGS — change these 2 lines for the real competition dataset
 # ---------------------------------------------------------------------------
@@ -261,3 +263,8 @@ metadata = {
 with open(os.path.join(MODEL_OUT_DIR, "metadata.json"), "w") as f:
     json.dump(metadata, f, indent=2)
 print(f"Saved trained model + metadata to {MODEL_OUT_DIR}/ — the app will pick it up automatically.")
+
+# ---------------------------------------------------------------------------
+# 10. LOG THIS EXPERIMENT — one row in EXPERIMENT_LOG.md, every run, automatic.
+# ---------------------------------------------------------------------------
+log_experiment(DATA_PATH, TARGET_COLUMN, "regression", "R2", baseline_val_r2, winner_name, winner_score, test_r2)

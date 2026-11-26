@@ -12,13 +12,17 @@ Kala Jadu/
 │   └── make_practice_data.py   generates them (run once, already done)
 ├── pipelines/
 │   ├── classification_template.py   use if the target is a CATEGORY
-│   └── regression_template.py       use if the target is a NUMBER
+│   ├── regression_template.py       use if the target is a NUMBER
+│   └── log_experiment.py            shared helper, auto-appends EXPERIMENT_LOG.md
 ├── models/                     trained model + metadata get saved here
 │   ├── model.joblib
-│   └── metadata.json
+│   ├── metadata.json
+│   ├── feature_importance.png  which features drive the winning model
+│   └── residuals.png / classification_confusion_matrix.png  error analysis
 ├── app/
 │   ├── predict.py              glue code — do not need to touch this
 │   └── app.py                  the demo app judges will click through
+├── EXPERIMENT_LOG.md           every run, auto-logged — what you tried, the score, did it help
 └── requirements.txt
 ```
 
@@ -40,13 +44,18 @@ Kala Jadu/
    `regression_template.py`) and edit the two settings at the top:
    `DATA_PATH` and `TARGET_COLUMN`.
 4. Run it: `python pipelines/classification_template.py` (or the regression one).
-   Read the printed EDA, metrics, and the auto-generated justification text —
-   this is what Kashaf turns into the judge explanation.
+   **This takes ~10-11 minutes** (it compares 3 models — Random Forest,
+   Gradient Boosting, and an ensemble of both — sequentially, on purpose, for
+   reliability). It isn't hung; let it finish. Read the printed EDA, model
+   comparison, and the auto-generated justification text — this is what Kashaf
+   turns into the judge explanation.
 5. If the train/validation gap warning prints, go back and simplify the model
    or tune further before moving on — don't ignore it.
 6. Launch the app: `streamlit run app/app.py` — confirm the form matches the
    real columns and a prediction comes back correctly.
-7. Rehearse the demo: problem → approach → why this model → metrics → live demo.
+7. Check `EXPERIMENT_LOG.md` — the run you just did was logged automatically.
+   Add a one-line note by hand if there's context worth remembering.
+8. Rehearse the demo: problem → approach → why this model → metrics → live demo.
 
 ## One-time setup (do this before Sunday)
 
