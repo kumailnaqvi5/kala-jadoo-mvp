@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+streamlit_out.log
+streamlit_err.log
+.streamlit/secrets.toml

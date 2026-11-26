@@ -1,0 +1,32 @@
+{
+  "task_type": "regression",
+  "feature_names": [
+    "age",
+    "sex",
+    "bmi",
+    "bp",
+    "s1",
+    "s2",
+    "s3",
+    "s4",
+    "s5",
+    "s6"
+  ],
+  "numeric_features": [
+    "age",
+    "sex",
+    "bmi",
+    "bp",
+    "s1",
+    "s2",
+    "s3",
+    "s4",
+    "s5",
+    "s6"
+  ],
+  "categorical_features": [],
+  "categorical_options": {},
+  "target_column": "target",
+  "test_rmse": 56.8741728289548,
+  "test_r2": 0.44080499225979963
+}
