@@ -35,3 +35,56 @@ def log_experiment(
     with open(LOG_PATH, "a") as f:
         f.write(row)
     print(f"\nLogged this run to {LOG_PATH}")
+
+
+SUMMARY_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "LATEST_RUN_SUMMARY.md"
+)
+
+
+def write_run_summary(
+    data_path, target_column, task_type, model_rows, justification, top_features, error_examples_text
+):
+    """Overwritten every run (unlike the append-only log) — always shows the
+    CURRENT state only. This is the file teammates with no code/terminal
+    access should bookmark on GitHub and refresh after each push; it needs
+    nothing beyond a browser."""
+    lines = [
+        "# Latest Run Summary",
+        "",
+        "For teammates without terminal/code access — refresh this GitHub page "
+        "after being told a new run finished and pushed.",
+        "",
+        f"**Last updated:** {datetime.datetime.now():%Y-%m-%d %H:%M}",
+        f"**Dataset:** `{data_path}`  ",
+        f"**Target column:** `{target_column}`  ",
+        f"**Task:** {task_type}",
+        "",
+        "## Model comparison (cross-validated score, best first)",
+        "",
+    ]
+    for name, score in model_rows:
+        lines.append(f"- {name}: {score:.3f}")
+    lines += [
+        "",
+        "## Why we picked this model (read this out to judges)",
+        "",
+        justification,
+        "",
+        "## Top features driving the prediction",
+        "",
+    ]
+    for feat in top_features:
+        lines.append(f"- {feat}")
+    lines += [
+        "",
+        "## Where it gets it wrong (for Q&A)",
+        "",
+        "```",
+        error_examples_text,
+        "```",
+        "",
+    ]
+    with open(SUMMARY_PATH, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    print(f"Wrote {SUMMARY_PATH} — share its GitHub link with teammates who have no code access.")

@@ -32,7 +32,7 @@ from sklearn.model_selection import GridSearchCV, cross_val_score, train_test_sp
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-from log_experiment import log_experiment
+from log_experiment import log_experiment, write_run_summary
 
 # ---------------------------------------------------------------------------
 # 1. SETTINGS — change these 2 lines for the real competition dataset
@@ -166,17 +166,17 @@ for name, score, _ in candidates:
 print("  (Random Forest params:", rf_search.best_params_, ")")
 print("  (Gradient Boosting params:", hgb_search.best_params_, ")")
 
-print("\nJUSTIFICATION TEMPLATE — fill this in for judges:")
-print(
-    "  'We compared Random Forest, Gradient Boosting, and an averaging ensemble of\n"
-    "   both (plus a Linear Regression baseline at {:.3f} R2) using 5-fold\n"
-    "   cross-validation on the training set only. {} scored highest ({:.3f} vs {:.3f}\n"
-    "   R2 for the runner-up), so we selected it. Hyperparameters were tuned via grid\n"
-    "   search over the same cross-validation, never against the validation or test\n"
-    "   sets, to avoid overfitting to any single split.'".format(
+justification = (
+    "We compared Random Forest, Gradient Boosting, and an averaging ensemble of "
+    "both (plus a Linear Regression baseline at {:.3f} R2) using 5-fold "
+    "cross-validation on the training set only. {} scored highest ({:.3f} vs {:.3f} "
+    "R2 for the runner-up), so we selected it. Hyperparameters were tuned via grid "
+    "search over the same cross-validation, never against the validation or test "
+    "sets, to avoid overfitting to any single split.".format(
         baseline_val_r2, winner_name, winner_score, runner_up_score
     )
 )
+print("\nJUSTIFICATION TEMPLATE — fill this in for judges:\n  '" + justification + "'")
 
 # ---------------------------------------------------------------------------
 # 7. CHECK FOR OVERFITTING — compare train vs validation error
@@ -236,12 +236,13 @@ plt.savefig(os.path.join(MODEL_OUT_DIR, "residuals.png"))
 print(f"Saved residual plot to {MODEL_OUT_DIR}/residuals.png")
 
 worst_idx = np.argsort(-np.abs(residuals))[:3]
-print("\nLargest-error examples to have ready for judge Q&A ('where does it get it wrong?'):")
-print(
+error_examples_text = (
     X_test.iloc[worst_idx]
     .assign(actual=y_test.values[worst_idx], predicted=y_pred[worst_idx], error=residuals[worst_idx])
     .to_string()
 )
+print("\nLargest-error examples to have ready for judge Q&A ('where does it get it wrong?'):")
+print(error_examples_text)
 
 # ---------------------------------------------------------------------------
 # 9. SAVE THE MODEL + METADATA — app/app.py reads this automatically
@@ -266,5 +267,16 @@ print(f"Saved trained model + metadata to {MODEL_OUT_DIR}/ — the app will pick
 
 # ---------------------------------------------------------------------------
 # 10. LOG THIS EXPERIMENT — one row in EXPERIMENT_LOG.md, every run, automatic.
+# Also overwrite LATEST_RUN_SUMMARY.md — the file teammates with no code
+# access read on GitHub instead.
 # ---------------------------------------------------------------------------
 log_experiment(DATA_PATH, TARGET_COLUMN, "regression", "R2", baseline_val_r2, winner_name, winner_score, test_r2)
+write_run_summary(
+    DATA_PATH,
+    TARGET_COLUMN,
+    "regression",
+    [(name, score) for name, score, _ in candidates],
+    justification,
+    list(top_features[:5]),
+    error_examples_text,
+)
