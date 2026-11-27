@@ -57,7 +57,7 @@ Kala Jadu/
    Add a one-line note by hand if there's context worth remembering.
 8. Rehearse the demo: problem → approach → why this model → metrics → live demo.
 
-## One-time setup (do this before Sunday)
+## One-time setup (do this before competition day)
 
 ```powershell
 cd "C:\Kala Jadu"
