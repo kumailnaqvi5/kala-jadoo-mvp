@@ -41,6 +41,25 @@ calendar = load_calendar()
 train_labels = pd.read_csv(os.path.join(DATA_DIR, "train/task_a_labels.csv"))
 train_labels["date"] = pd.to_datetime(train_labels["date"])
 
+# LEAKAGE FIX: verified empirically that train's complaints_24h varies across
+# the 4 blocks of a day and is measurably higher (75% of the time, +1.75 on
+# average) in the specific block that actually tripped that same day for that
+# same feeder — i.e. it partly reflects complaints caused BY the trip it's
+# meant to help predict. Test's complaints_24h is confirmed constant across
+# all 4 blocks of a day (a clean pre-day snapshot), so training on the raw
+# per-block value would teach the model a signal test can never provide.
+# Fix: replace it with the PRIOR day's end-of-day (block 3) value — the
+# latest point that is guaranteed to predate every block of the target day.
+day_snapshot = (
+    train_labels[train_labels["block"] == 3][["feeder_id", "date", "complaints_24h"]]
+    .rename(columns={"complaints_24h": "complaints_24h_safe"})
+)
+day_snapshot["date"] = day_snapshot["date"] + pd.Timedelta(days=1)
+train_labels = train_labels.merge(day_snapshot, on=["feeder_id", "date"], how="left")
+train_labels["complaints_24h_safe"] = train_labels["complaints_24h_safe"].fillna(0)
+train_labels["complaints_24h"] = train_labels["complaints_24h_safe"]  # overwrite the leaky column
+train_labels = train_labels.drop(columns=["complaints_24h_safe"])
+
 train_weather = pd.read_csv(os.path.join(DATA_DIR, "train/weather.csv"))
 train_weather_blk = weather_block_features(train_weather)
 

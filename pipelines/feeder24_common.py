@@ -84,6 +84,53 @@ def trailing_trip_counts_train(trip_log_df, feeders, dates, window_days=7):
     return pd.concat(out, ignore_index=True)
 
 
+def recent_demand_lookup(clean_df, max_lag_days=7):
+    """Build a per-feeder lookup of recent clean demand, for two features:
+    recent_mean_load (that feeder's average load over its last available
+    clean hours, any hour) and a per-(feeder,hour) same-hour trailing mean —
+    both computable from ONLY a trailing window, so they work identically on
+    a 7-day test history as on the full train history (never a feature that
+    needs more than what test actually provides).
+
+    `clean_df` must have columns feeder_id, ts (hourly, already in the same
+    clock as everything else), load.
+    """
+    overall = clean_df.groupby("feeder_id")["load"].mean().rename("recent_mean_load")
+    by_hour = (
+        clean_df.assign(hour=clean_df["ts"].dt.hour)
+        .groupby(["feeder_id", "hour"])["load"]
+        .mean()
+        .rename("recent_same_hour_mean")
+    )
+    return overall, by_hour
+
+
+def trailing_demand_features_train(clean_df, rows_df, max_lag_days=7):
+    """TRAIN only: for every (feeder_id, date, hour) row, compute the two
+    recent-demand features using ONLY the `max_lag_days` strictly before that
+    row's date (never including the row's own day) — mirrors exactly what a
+    7-day test history window can see, so train and test features are built
+    the same way."""
+    clean_df = clean_df.sort_values("ts")
+    out_overall = []
+    out_hour = []
+    unique_dates = pd.to_datetime(sorted(rows_df["date"].unique()))
+    for feeder, g in clean_df.groupby("feeder_id"):
+        g = g.set_index("ts")
+        for d in unique_dates:
+            window_start = d - pd.Timedelta(days=max_lag_days)
+            win = g.loc[window_start:d - pd.Timedelta(hours=1)]
+            if len(win) == 0:
+                out_overall.append((feeder, d, np.nan))
+                continue
+            out_overall.append((feeder, d, win["load"].mean()))
+            for h, grp in win.groupby(win.index.hour):
+                out_hour.append((feeder, d, h, grp["load"].mean()))
+    overall_df = pd.DataFrame(out_overall, columns=["feeder_id", "date", "recent_mean_load"])
+    hour_df = pd.DataFrame(out_hour, columns=["feeder_id", "date", "hour", "recent_same_hour_mean"])
+    return overall_df, hour_df
+
+
 def shed_or_tripped_hours(shedding_log_df, trip_log_df, date_format=None):
     """Build a set of (feeder_id, hour_timestamp) pairs that were NOT fully
     energised — used to exclude censored meter readings from Task B's

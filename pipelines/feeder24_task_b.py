@@ -26,7 +26,13 @@ from sklearn.metrics import mean_squared_error, r2_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-from feeder24_common import load_calendar, load_feeders, shed_or_tripped_hours, weather_hour_features
+from feeder24_common import (
+    load_calendar,
+    load_feeders,
+    shed_or_tripped_hours,
+    trailing_demand_features_train,
+    weather_hour_features,
+)
 
 DATA_DIR = "data/FEEDER-24"
 MODEL_OUT_DIR = "models/feeder24_task_b"
@@ -39,7 +45,12 @@ feeders = load_feeders()
 calendar = load_calendar()
 
 meter = pd.read_csv(os.path.join(DATA_DIR, "train/meter_readings.csv"))
-meter["ts"] = pd.to_datetime(meter["ts"]).dt.floor("h")
+# The problem statement says meter ts is UTC, while shedding_log/trip_log/
+# calendar/weather are all PKT (UTC+5) — verified directly against a real
+# trip event (the zero-load window in raw ts sat exactly 5h before the
+# trip_log's stated time). Converting here so every downstream join and the
+# shed/trip exclusion below compare timestamps in the same clock.
+meter["ts"] = (pd.to_datetime(meter["ts"]) + pd.Timedelta(hours=5)).dt.floor("h")
 
 # Meters get replaced/reconfigured and links drop (per the problem statement) —
 # some readings are obvious sensor-fault spikes (e.g. 11,122 MW on a feeder
@@ -64,15 +75,31 @@ clean["date"] = clean["ts"].dt.normalize()
 clean["hour"] = clean["ts"].dt.hour
 clean["day_of_week"] = clean["ts"].dt.dayofweek
 
+# Recent-demand lag features — likely the single strongest predictor of
+# demand, but built using ONLY the trailing 7 days before each row's date
+# (never the full history), because that's all a real test window ever
+# provides. Using more than that here would look great in validation and
+# then silently fail (or do nothing) on the real test windows.
+print("\nBuilding trailing 7-day demand features (this loops per feeder/date, takes a minute)...")
+recent_overall, recent_hour = trailing_demand_features_train(clean[["feeder_id", "ts", "load"]], clean)
+print("Done.")
+
 train_weather_hr = weather_hour_features(pd.read_csv(os.path.join(DATA_DIR, "train/weather.csv")))
 
 train_feat = (
     clean.merge(feeders, on="feeder_id", how="left")
     .merge(calendar, on="date", how="left")
     .merge(train_weather_hr, on=["date", "hour"], how="left")
+    .merge(recent_overall, on=["feeder_id", "date"], how="left")
+    .merge(recent_hour, on=["feeder_id", "date", "hour"], how="left")
 )
 train_feat["is_holiday"] = train_feat["is_holiday"].fillna(0)
 train_feat["ramadan"] = train_feat["ramadan"].fillna(0)
+# No 7-day history yet (very start of the training period) — fall back to the
+# feeder's overall mean load rather than dropping the row.
+fallback = train_feat.groupby("feeder_id")["load"].transform("mean")
+train_feat["recent_mean_load"] = train_feat["recent_mean_load"].fillna(fallback)
+train_feat["recent_same_hour_mean"] = train_feat["recent_same_hour_mean"].fillna(fallback)
 
 print("Train feature table shape:", train_feat.shape)
 print("Missing values:\n", train_feat.isna().sum()[train_feat.isna().sum() > 0])
@@ -83,11 +110,12 @@ FEATURE_COLS = [
     "feeder_id", "hour", "day_of_week", "is_holiday", "ramadan",
     "temp_c", "humidity", "wind_kmh", "rain_mm", "cloud_pct",
     "grid_station", "category", "critical", "capacity_mw", "transformer_age_years",
-    "loss_band", "priority_weight",
+    "loss_band", "priority_weight", "recent_mean_load", "recent_same_hour_mean",
 ]
 NUMERIC = [
     "hour", "day_of_week", "is_holiday", "ramadan", "temp_c", "humidity", "wind_kmh", "rain_mm",
     "cloud_pct", "capacity_mw", "transformer_age_years", "priority_weight",
+    "recent_mean_load", "recent_same_hour_mean",
 ]
 CATEGORICAL = ["feeder_id", "grid_station", "category", "critical", "loss_band"]
 
@@ -185,13 +213,46 @@ test_rows["day_of_week"] = test_rows["date"].dt.dayofweek
 
 test_weather_hr = weather_hour_features(pd.read_csv(os.path.join(DATA_DIR, "test/weather.csv")))
 
+# Clean test's own 7-day meter history the same way as train (UTC fix, sensor
+# faults, shed/trip exclusion) so the recent-demand features are built
+# identically on both sides — this is exactly the logic the MVP app needs to
+# reuse unchanged on a brand new test folder.
+test_meter = pd.read_csv(os.path.join(DATA_DIR, "test/meter_readings.csv"))
+test_meter["ts"] = (pd.to_datetime(test_meter["ts"]) + pd.Timedelta(hours=5)).dt.floor("h")
+test_meter = test_meter.merge(feeders[["feeder_id", "capacity_mw"]], on="feeder_id", how="left")
+test_meter = test_meter[test_meter["load"] <= 2 * test_meter["capacity_mw"]].drop(columns=["capacity_mw"])
+
+test_shedding_log = pd.read_csv(os.path.join(DATA_DIR, "test/shedding_log.csv"))
+test_trip_log_hist = pd.read_csv(os.path.join(DATA_DIR, "test/trip_log.csv"))
+test_bad_hours = set()
+for window_id, grp in test_shedding_log.groupby("window_id"):
+    for feeder, hour in shed_or_tripped_hours(grp, test_trip_log_hist[test_trip_log_hist.window_id == window_id]):
+        test_bad_hours.add((window_id, feeder, hour))
+test_meter["is_bad"] = test_meter.apply(
+    lambda r: (r["window_id"], r["feeder_id"], r["ts"]) in test_bad_hours, axis=1
+)
+test_clean = test_meter[~test_meter["is_bad"]].copy()
+
+# Grouped by window_id (each window's 7-day history is independent of the others)
+recent_overall_test_w = test_clean.groupby(["window_id", "feeder_id"])["load"].mean().rename("recent_mean_load").reset_index()
+recent_hour_test_w = (
+    test_clean.assign(hour=test_clean["ts"].dt.hour)
+    .groupby(["window_id", "feeder_id", "hour"])["load"].mean()
+    .rename("recent_same_hour_mean").reset_index()
+)
+
 test_feat = (
     test_rows.merge(feeders, on="feeder_id", how="left")
     .merge(calendar, on="date", how="left")
     .merge(test_weather_hr, on=["date", "hour"], how="left")
+    .merge(recent_overall_test_w, on=["window_id", "feeder_id"], how="left")
+    .merge(recent_hour_test_w, on=["window_id", "feeder_id", "hour"], how="left")
 )
 test_feat["is_holiday"] = test_feat["is_holiday"].fillna(0)
 test_feat["ramadan"] = test_feat["ramadan"].fillna(0)
+test_fallback = test_feat.groupby("feeder_id")["capacity_mw"].transform(lambda s: s.iloc[0]) * 0.3
+test_feat["recent_mean_load"] = test_feat["recent_mean_load"].fillna(test_fallback)
+test_feat["recent_same_hour_mean"] = test_feat["recent_same_hour_mean"].fillna(test_feat["recent_mean_load"])
 
 missing = test_feat[FEATURE_COLS].isna().sum()
 if missing.sum() > 0:
