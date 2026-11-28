@@ -10,6 +10,7 @@ one dataset. See MODEL_CARD.md for full methodology.
 Run with:  streamlit run app/app.py
 """
 
+import importlib
 import sys
 import tempfile
 import zipfile
@@ -20,7 +21,13 @@ import streamlit as st
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.append(str(ROOT / "pipelines"))
+import feeder24_common  # noqa: E402
 import feeder24_inference as inf  # noqa: E402
+
+# Streamlit re-runs this file after a deploy but keeps already-imported modules
+# in memory; reload them so pipeline code always matches the models on disk.
+importlib.reload(feeder24_common)
+importlib.reload(inf)
 
 st.set_page_config(page_title="FEEDER-24 — Kala Jadoo Developers", page_icon="⚡", layout="wide")
 
