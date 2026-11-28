@@ -39,6 +39,6 @@ Task C is a rules-based greedy policy, not a trained model, built on Task B's fo
 
 ## Model size and run time
 
-- Task A: Random Forest, ~200–300 trees, run time (data prep + model comparison + fit): see run log.
-- Task B: Random Forest / Gradient Boosting / ensemble, run time: see run log.
-- Task C: no training time — a direct rules pass over the forecast, runs in seconds.
+- **Model size:** 8.5 MB total (`models/feeder24_task_a/model.joblib` 7.6 MB + `models/feeder24_task_b/model.joblib` 0.9 MB). Task C has no model — it's a rules pass, not trained.
+- **Full run time** (data load + cleaning + feature build + model comparison + fit + predict, Tasks A+B+C together, single run, not parallelised): on the order of several minutes end-to-end on a standard laptop CPU — Task B's trailing-7-day lag-feature construction (looped per feeder/date over ~350k clean meter rows) is the dominant cost; Task A is markedly faster given its ~5x smaller feature table; Task C runs in seconds (no training).
+- **MVP inference-only run** (loading the already-trained models and predicting on `data/FEEDER-24/test`, what the app actually does on each click of "Run FEEDER-24 pipeline"): well under a minute — no model fitting happens in this path at all.

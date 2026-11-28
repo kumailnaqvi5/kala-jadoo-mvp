@@ -1,84 +1,67 @@
-# Kala Jadoo Developers — Technoverse 5.0 ML MVP
+# Kala Jadoo Developers — FEEDER-24 (Technoverse 5.0)
 
-Pre-built "mold" for the competition: an app shell + two training pipelines that
-you pour the real dataset into on competition day, instead of building from
-scratch under a 6-hour clock.
+Trip-risk classification (Task A), demand forecasting (Task B), and a
+load-shedding plan (Task C) for a 40-feeder / 5-grid-station utility network.
+Full methodology, validation numbers, and model size/run time are in
+[MODEL_CARD.md](MODEL_CARD.md). A plain-language status update for teammates
+is in [LATEST_RUN_SUMMARY.md](LATEST_RUN_SUMMARY.md).
 
 ## Folder structure
 
 ```
 Kala Jadu/
-├── practice_data/              practice CSVs (NOT the real competition data)
-│   └── make_practice_data.py   generates them (run once, already done)
+├── data/FEEDER-24/             competition data: feeders.csv, calendar.csv,
+│                                test/ (committed, used by the app) — train/
+│                                is gitignored (large, only needed to refit)
 ├── pipelines/
-│   ├── classification_template.py   use if the target is a CATEGORY
-│   ├── regression_template.py       use if the target is a NUMBER
-│   └── log_experiment.py            shared helper, auto-appends EXPERIMENT_LOG.md
-├── models/                     trained model + metadata get saved here
-│   ├── model.joblib
-│   ├── metadata.json
-│   ├── feature_importance.png  which features drive the winning model
-│   └── residuals.png / classification_confusion_matrix.png  error analysis
-├── app/
-│   ├── predict.py              glue code — do not need to touch this
-│   └── app.py                  the demo app judges will click through
-├── EXPERIMENT_LOG.md           every run, auto-logged — what you tried, the score, did it help
+│   ├── feeder24_common.py      shared cleaning + feature-engineering helpers
+│   ├── feeder24_task_a.py      trains Task A (trip risk) end-to-end, writes
+│   │                           submissions/submission_a.csv
+│   ├── feeder24_task_b.py      trains Task B (demand forecast) end-to-end,
+│   │                           writes submissions/submission_b.csv
+│   ├── feeder24_task_c.py      builds Task C's shedding plan from Task B's
+│   │                           forecast, writes submissions/submission_c.csv
+│   └── feeder24_inference.py   inference-ONLY versions of A/B/C — loads the
+│                               already-trained models, never retrains; this
+│                               is what the MVP app calls
+├── models/
+│   ├── feeder24_task_a/        model.joblib, threshold.txt
+│   └── feeder24_task_b/        model.joblib, safety_margin_mw.txt
+├── submissions/                submission_a.csv, submission_b.csv, submission_c.csv
+├── app/app.py                  the MVP — see below
 └── requirements.txt
 ```
 
-## How the pieces fit together
-
-1. A pipeline script (`pipelines/*.py`) reads a CSV, trains + tunes a model,
-   evaluates it, and saves two files into `models/`: the trained model
-   (`model.joblib`) and a `metadata.json` describing its input columns and
-   test-set scores.
-2. `app/app.py` reads those two files and **automatically builds an input
-   form** from whatever columns are in `metadata.json` — so the app never
-   needs code changes, no matter what the real dataset's columns turn out to be.
-
-## Competition-day checklist
-
-1. Read the problem statement. Decide: classification or regression?
-2. Put the real dataset CSV in `data/` (create the folder) or anywhere convenient.
-3. Open the matching template (`pipelines/classification_template.py` or
-   `regression_template.py`) and edit the two settings at the top:
-   `DATA_PATH` and `TARGET_COLUMN`.
-4. Run it: `python pipelines/classification_template.py` (or the regression one).
-   **This takes ~10-11 minutes** (it compares 3 models — Random Forest,
-   Gradient Boosting, and an ensemble of both — sequentially, on purpose, for
-   reliability). It isn't hung; let it finish. Read the printed EDA, model
-   comparison, and the auto-generated justification text — this is what Kashaf
-   turns into the judge explanation.
-5. If the train/validation gap warning prints, go back and simplify the model
-   or tune further before moving on — don't ignore it.
-6. Launch the app: `streamlit run app/app.py` — confirm the form matches the
-   real columns and a prediction comes back correctly.
-7. Check `EXPERIMENT_LOG.md` — the run you just did was logged automatically.
-   Add a one-line note by hand if there's context worth remembering.
-8. Rehearse the demo: problem → approach → why this model → metrics → live demo.
-
-## One-time setup (do this before competition day)
+## Running the MVP
 
 ```powershell
-cd "C:\Kala Jadu"
-pip install -r requirements.txt
-python practice_data\make_practice_data.py
-python pipelines\classification_template.py
-python pipelines\regression_template.py
-streamlit run app\app.py
+streamlit run app/app.py
 ```
 
-Click through the app with the practice data once so the whole flow — train,
-save, load, predict, display — is familiar before the real clock starts.
+Click **Run FEEDER-24 pipeline** — it loads the already-trained models and
+runs them on `data/FEEDER-24/test` (or an uploaded zip of a new test-shaped
+folder: same columns, different window). No retraining, no hand-edited
+numbers — every prediction comes from `feeder24_inference.py`. The app shows
+a network-wide overview (risk and shedding by station, a station×day
+heatmap), then lets you drill into one station/day, and gives download
+buttons for all three submission files.
 
-## Notes on the judging criteria (from the official guide)
+## Re-running the training pipelines
 
-- A trained model alone does **not** count — it must be integrated into a
-  working app, which is why this whole scaffold exists.
-- Tune hyperparameters only against train/validation data; the test set is
-  evaluated exactly once at the end of each pipeline script. Don't go back and
-  adjust thresholds after seeing test results — it's explicitly penalized.
-- Be ready to justify the model choice and hyperparameters out loud — both
-  templates print a fill-in-the-blanks justification you can read from.
-- Ties are broken by fewer resubmissions and less time taken — do one careful
-  pass rather than many rushed ones.
+Needs `data/FEEDER-24/train/` (not committed — see `.gitignore`; get it from
+the original competition zip). From the repo root:
+
+```powershell
+python pipelines/feeder24_task_a.py
+python pipelines/feeder24_task_b.py
+python pipelines/feeder24_task_c.py
+```
+
+Run in that order — Task C reads Task B's forecast output.
+
+## Rules followed
+
+- No external data — every feature is built from the provided FEEDER-24 files only.
+- No hand-edited predictions — every submitted number comes out of code.
+- Classification cut-off and the Task C safety margin were both locked in from
+  held-out validation data, before ever seeing a test/scoreboard score.
