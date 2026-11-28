@@ -48,6 +48,7 @@ TASK_A_FEATURE_COLS = [
     "temp_mean", "temp_max", "humidity_mean", "wind_mean", "wind_max", "rain_sum", "cloud_mean",
     "heat_wind_interaction",
     "recent_mean_load", "recent_mean_voltage", "loading_ratio",
+    "block_load_mean", "block_load_max", "block_loading_ratio",
 ]
 TASK_B_FEATURE_COLS = [
     "feeder_id", "hour", "day_of_week", "is_holiday", "ramadan",
@@ -147,6 +148,19 @@ def run_task_a(data_dir):
     )
     feat = feat.merge(station_trailing, on=["grid_station", "date"], how="left")
     feat["heat_wind_interaction"] = feat["temp_max"] * feat["wind_max"]
+    hour_load = (
+        clean_meter.assign(hour=clean_meter["ts"].dt.hour)
+        .groupby(["window_id", "feeder_id", "hour"])["load"].mean().rename("recent_same_hour_mean").reset_index()
+    )
+    block_load = (
+        hour_load.assign(block=hour_load["hour"] // 6)
+        .groupby(["window_id", "feeder_id", "block"])["recent_same_hour_mean"]
+        .agg(block_load_mean="mean", block_load_max="max").reset_index()
+    )
+    feat = feat.merge(block_load, on=["window_id", "feeder_id", "block"], how="left")
+    for c in ("block_load_mean", "block_load_max"):
+        feat[c] = feat[c].fillna(feat["recent_mean_load"])
+    feat["block_loading_ratio"] = feat["block_load_max"] / feat["capacity_mw"]
 
     model = joblib.load(os.path.join(MODEL_A_DIR, "model.joblib"))
     with open(os.path.join(MODEL_A_DIR, "threshold.txt")) as f:

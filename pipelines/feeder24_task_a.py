@@ -76,7 +76,14 @@ trailing = trailing_trip_counts_train(train_trip_log, feeders["feeder_id"].uniqu
 # leaks beyond what a real test window provides.
 print("\nBuilding recent load + voltage features for Task A (reuses Task B's cleaning logic)...")
 clean_meter = load_clean_meter_train(DATA_DIR, feeders)
-recent_load, _ = trailing_demand_features_train(clean_meter, train_labels, value_col="load")
+recent_load, recent_hour_load = trailing_demand_features_train(clean_meter, train_labels, value_col="load")
+# How loaded this feeder typically runs in THIS 6-hour block (trailing 7 days):
+# overload is the most common recorded trip cause, and it is block-specific.
+block_load = (
+    recent_hour_load.assign(block=recent_hour_load["hour"] // 6)
+    .groupby(["feeder_id", "date", "block"])["recent_same_hour_mean"]
+    .agg(block_load_mean="mean", block_load_max="max").reset_index()
+)
 recent_voltage, _ = trailing_demand_features_train(
     clean_meter, train_labels, value_col="voltage_kv",
     out_names=("recent_mean_voltage", "_unused_same_hour_voltage"),
@@ -116,6 +123,10 @@ train_feat = train_feat.merge(station_trailing, on=["grid_station", "date"], how
 # Weather-extreme interaction — heat and wind together stress old
 # transformers more than either alone.
 train_feat["heat_wind_interaction"] = train_feat["temp_max"] * train_feat["wind_max"]
+train_feat = train_feat.merge(block_load, on=["feeder_id", "date", "block"], how="left")
+for c in ("block_load_mean", "block_load_max"):
+    train_feat[c] = train_feat[c].fillna(train_feat["recent_mean_load"])
+train_feat["block_loading_ratio"] = train_feat["block_load_max"] / train_feat["capacity_mw"]
 
 print("Train feature table shape:", train_feat.shape)
 print("Missing values:\n", train_feat.isna().sum()[train_feat.isna().sum() > 0])
@@ -127,12 +138,14 @@ FEATURE_COLS = [
     "temp_mean", "temp_max", "humidity_mean", "wind_mean", "wind_max", "rain_sum", "cloud_mean",
     "heat_wind_interaction",
     "recent_mean_load", "recent_mean_voltage", "loading_ratio",
+    "block_load_mean", "block_load_max", "block_loading_ratio",
 ]
 NUMERIC = [
     "complaints_24h", "trips_recent", "station_trips_recent", "capacity_mw", "transformer_age_years",
     "priority_weight", "is_holiday", "ramadan", "temp_mean", "temp_max", "humidity_mean", "wind_mean",
     "wind_max", "rain_sum", "cloud_mean", "heat_wind_interaction",
     "recent_mean_load", "recent_mean_voltage", "loading_ratio",
+    "block_load_mean", "block_load_max", "block_loading_ratio",
 ]
 CATEGORICAL = ["block", "feeder_id", "grid_station", "category", "critical", "loss_band"]
 
@@ -276,6 +289,19 @@ test_station_trailing = (
 )
 test_feat = test_feat.merge(test_station_trailing, on=["grid_station", "date"], how="left")
 test_feat["heat_wind_interaction"] = test_feat["temp_max"] * test_feat["wind_max"]
+test_hour_load = (
+    test_clean_meter.assign(hour=test_clean_meter["ts"].dt.hour)
+    .groupby(["window_id", "feeder_id", "hour"])["load"].mean().rename("recent_same_hour_mean").reset_index()
+)
+test_block_load = (
+    test_hour_load.assign(block=test_hour_load["hour"] // 6)
+    .groupby(["window_id", "feeder_id", "block"])["recent_same_hour_mean"]
+    .agg(block_load_mean="mean", block_load_max="max").reset_index()
+)
+test_feat = test_feat.merge(test_block_load, on=["window_id", "feeder_id", "block"], how="left")
+for c in ("block_load_mean", "block_load_max"):
+    test_feat[c] = test_feat[c].fillna(test_feat["recent_mean_load"])
+test_feat["block_loading_ratio"] = test_feat["block_load_max"] / test_feat["capacity_mw"]
 
 missing = test_feat[FEATURE_COLS].isna().sum()
 if missing.sum() > 0:

@@ -198,8 +198,11 @@ safety_margin_mw = (
 print(f"\n85th percentile of station-level validation under-prediction: {safety_margin_mw:.3f} MW")
 # Operating margin for Task C: chosen by replaying the official cost rules
 # (unserved load, overload, pick-up, limit charges) on these held-out days for
-# margins 0-3 MW with the cost-per-MW planner; 1.5 MW had the lowest cost.
-safety_margin_mw = 1.5
+# margins 0-3 MW with the cost-per-MW planner. 1.0 and 1.25 MW tied for the
+# lowest cost (both beat 1.5 on all 5 synthetic-supply seeds); 1.25 is used
+# because target-day weather is a noisier forecast than the observed weather
+# the validation days had, so test forecast error runs a little larger.
+safety_margin_mw = 1.25
 with open(os.path.join(MODEL_OUT_DIR, "safety_margin_mw.txt"), "w") as f:
     f.write(str(safety_margin_mw))
 

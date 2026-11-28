@@ -10,9 +10,9 @@ A grid utility gave us real feeder-level data (meters, weather, trip logs, shedd
 
 ## The numbers (this run)
 
-- **Task A — trip risk:** ROC-AUC **0.755**, F1 **0.332** at the chosen cutoff (0.65). About the same as the previous 0.761 / 0.326.
+- **Task A — trip risk:** ROC-AUC **0.774**, F1 **0.343** at the chosen cutoff (0.68), up from 0.761 / 0.326 — mainly from a new "how loaded is this feeder in this 6-hour block" feature (overload is the most common trip cause).
 - **Task B — demand forecast:** R² **0.938**, RMSE **0.460 MW** on a genuinely unseen 60-day holdout (was 0.843 / 0.749). On the exact same rows, the new model's error is 0.459 vs 0.491 for the old one.
-- **Task C — shedding plan:** sheds **16.9%** of feeder-hours. Replaying the official cost rules on held-out days, it costs about **31% less** than the previous plan. 0 critical feeders ever shed.
+- **Task C — shedding plan:** sheds **16.1%** of feeder-hours. Replaying the official cost rules on held-out days, it costs about **33% less** than the previous plan. 0 critical feeders ever shed.
 
 ## Why we picked this model
 
