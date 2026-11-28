@@ -10,9 +10,9 @@ A grid utility gave us real feeder-level data (meters, weather, trip logs, shedd
 
 ## The numbers (this run)
 
-- **Task A — trip risk:** ROC-AUC **0.761**, F1 **0.326** at the chosen cutoff (0.68). Predicted trip rate 7.9% vs a true ~8.5% — sane, after removing a step that was over-flagging (see below).
-- **Task B — demand forecast:** R² **0.843**, RMSE **0.749 MW**, on a genuinely unseen 60-day holdout.
-- **Task C — shedding plan:** sheds **21.1%** of feeder-hours. 0 critical feeders ever shed (checked directly against the submission file).
+- **Task A — trip risk:** ROC-AUC **0.755**, F1 **0.332** at the chosen cutoff (0.65). About the same as the previous 0.761 / 0.326.
+- **Task B — demand forecast:** R² **0.938**, RMSE **0.460 MW** on a genuinely unseen 60-day holdout (was 0.843 / 0.749). On the exact same rows, the new model's error is 0.459 vs 0.491 for the old one.
+- **Task C — shedding plan:** sheds **16.9%** of feeder-hours. Replaying the official cost rules on held-out days, it costs about **31% less** than the previous plan. 0 critical feeders ever shed.
 
 ## Why we picked this model
 
@@ -30,9 +30,12 @@ A grid utility gave us real feeder-level data (meters, weather, trip logs, shedd
 
 - **Task A data leak:** a "complaints in last 24h" column was quietly seeing into the future on the training data (it was higher specifically in the block that tripped). Fixed by using only the prior day's snapshot. Our honest score is *lower* than our first number — that's the leak going away, not a regression.
 - **Timezone bug:** meter timestamps were in UTC while every other file was Pakistan time (UTC+5) — silently misaligning which hours counted as "shed/tripped" vs. clean. Confirmed against a real trip event, then fixed.
-- **Sensor faults:** ~8% of raw meter readings were physically impossible (multiple times a feeder's rated capacity) — excluded before using them as training labels.
-- **Safety-margin bug:** Task C's shed rate briefly jumped to an alarming 30% because a per-feeder safety buffer was being added to *every* feeder at a station at once, compounding unrealistically. Fixed to apply the buffer once per station instead — shed rate is now a believable 21.1%.
-- **Task A calibration:** tried probability calibration to sharpen the cutoff; it actually made the model over-flag (predicted trip rate ~21% vs a true ~8%) without improving accuracy. Removed it — predicted trip rate is now 7.9%, right in line with the true rate.
+- **"Sensor faults" were really kW readings:** ~8% of raw meter readings looked impossible (about 1000x a feeder's capacity). A data audit showed they all come from seven old meters that reported kilowatts instead of megawatts until they were swapped. We now divide them by 1000 instead of throwing them away, recovering ~35,700 readings.
+- **Dropped-link zeros:** thousands of readings were exactly 0 with no shedding or trip logged — the meter's link dropped, not real zero demand. They were being used as "real" demand; now removed.
+- **Midnight shedding bug:** shedding logged as e.g. 22:00–00:00 was read as ending before it started, so only its first hour was excluded. Fixed.
+- **Safety-margin bug:** Task C's shed rate briefly jumped to 30% because a per-feeder buffer was added to every feeder at once. Fixed to apply once per station.
+- **Task C penalties:** 43% of the old plan's replayed cost was the 15-per-hour charge for shedding a feeder more than 6 hours a day or 2 hours in a row. The planner now counts that charge when choosing which feeder to shed, and the margin (1.5 MW) was picked by replaying the official cost rules on held-out days.
+- **Task A calibration:** tried probability calibration to sharpen the cutoff; it actually made the model over-flag (predicted trip rate ~21% vs a true ~8%) without improving accuracy. Removed it.
 
 ## Rules we're following
 
