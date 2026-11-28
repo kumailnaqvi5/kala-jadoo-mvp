@@ -96,6 +96,9 @@ sub_b, detail_b = results["sub_b"], results["detail_b"]
 sub_c, detail_c = results["sub_c"], results["detail_c"]
 margin = results["margin"]
 
+for df in (detail_a, detail_b, detail_c):
+    df["date"] = pd.to_datetime(df["date"])
+
 st.success(f"Done — {len(sub_a)} trip-risk rows, {len(sub_b)} demand rows, {len(sub_c)} shedding decisions.")
 
 m1, m2, m3, m4 = st.columns(4)
@@ -104,11 +107,41 @@ m2.metric("Mean forecast demand", f"{sub_b['demand_mw'].mean():.2f} MW")
 m3.metric("Shed rate", f"{sub_c['shed'].mean():.1%}")
 m4.metric("Safety margin (per station-hr)", f"{margin:.2f} MW")
 
+# ---------------------------------------------------------------------------
+# NETWORK OVERVIEW — the whole test window at a glance, before drilling into
+# any one station/day. Answers "where is this actually bad?" immediately.
+# ---------------------------------------------------------------------------
 st.divider()
-st.subheader("Browse by station and day")
+st.header("Network overview")
+
+oc1, oc2 = st.columns(2)
+with oc1:
+    st.subheader("Trip risk by station")
+    risk_by_station = detail_a.groupby("grid_station")["trip_flag"].mean().sort_values(ascending=False)
+    st.bar_chart(risk_by_station, y_label="Predicted trip rate")
+with oc2:
+    st.subheader("Shed rate by station")
+    shed_by_station = detail_c.groupby("grid_station")["shed"].mean().sort_values(ascending=False)
+    st.bar_chart(shed_by_station, y_label="Fraction of feeder-hours shed")
+
+st.subheader("Shed rate by station and day")
+heatmap = detail_c.pivot_table(index="grid_station", columns="date", values="shed", aggfunc="mean")
+heatmap.columns = [d.strftime("%b %d") for d in heatmap.columns]
+st.dataframe(
+    heatmap.style.background_gradient(cmap="Reds", vmin=0, vmax=1).format("{:.0%}"),
+    width="stretch",
+)
+st.caption("Darker = more of that station's feeder-hours were shed that day. Scan this first to find the worst cases.")
+
+# ---------------------------------------------------------------------------
+# DRILL DOWN — pick one station + day to see row-level detail and the
+# demand-vs-available-capacity story behind any shedding.
+# ---------------------------------------------------------------------------
+st.divider()
+st.header("Drill into one station and day")
 
 stations = sorted(detail_a["grid_station"].dropna().unique())
-dates = sorted(pd.to_datetime(detail_a["date"]).dt.date.unique())
+dates = sorted(detail_a["date"].dt.date.unique())
 
 fc1, fc2 = st.columns(2)
 station_filter = fc1.selectbox("Grid station", ["All"] + list(stations))
@@ -120,7 +153,7 @@ def apply_filters(df):
     if station_filter != "All":
         out = out[out["grid_station"] == station_filter]
     if date_filter != "All":
-        out = out[pd.to_datetime(out["date"]).dt.date == date_filter]
+        out = out[out["date"].dt.date == date_filter]
     return out
 
 
@@ -128,21 +161,34 @@ tab_a, tab_b, tab_c = st.tabs(["Trip risk (A)", "Demand forecast (B)", "Shedding
 
 with tab_a:
     view = apply_filters(detail_a).sort_values(["date", "block", "feeder_id"])
-    st.dataframe(view, use_container_width=True, hide_index=True)
+    st.dataframe(view, width="stretch", hide_index=True)
     if len(view):
         st.bar_chart(view.groupby("block")["trip_flag"].mean(), x_label="Block", y_label="Predicted trip rate")
 
 with tab_b:
     view = apply_filters(detail_b).sort_values(["date", "hour", "feeder_id"])
-    st.dataframe(view, use_container_width=True, hide_index=True)
+    st.dataframe(view, width="stretch", hide_index=True)
     if len(view):
         st.line_chart(view.groupby("hour")["demand_mw"].mean(), x_label="Hour", y_label="Mean forecast demand (MW)")
 
 with tab_c:
     view = apply_filters(detail_c).sort_values(["date", "hour", "feeder_id"])
-    st.dataframe(view, use_container_width=True, hide_index=True)
-    if len(view):
+    st.dataframe(view, width="stretch", hide_index=True)
+
+    if station_filter != "All" and date_filter != "All":
+        st.subheader(f"Why: demand vs. available capacity — {station_filter}, {date_filter}")
+        by_hour = view.groupby("hour").agg(
+            **{"Forecast demand (MW)": ("demand_mw", "sum"), "Available supply (MW)": ("available_mw", "first")}
+        )
+        st.line_chart(by_hour)
+        shed_hours = sorted(view.loc[view["shed"] == 1, "hour"].unique())
+        if shed_hours:
+            st.caption(f"Feeders were shed during hour(s): {', '.join(map(str, shed_hours))}.")
+        else:
+            st.caption("No feeders were shed at this station on this day.")
+    elif len(view):
         st.bar_chart(view.groupby("hour")["shed"].mean(), x_label="Hour", y_label="Fraction of feeders shed")
+        st.caption("Pick one specific station and day above to see the demand-vs-capacity chart behind the decision.")
 
 st.divider()
 st.subheader("Download submission files")

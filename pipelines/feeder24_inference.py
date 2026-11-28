@@ -209,4 +209,11 @@ def run_task_c(data_dir, task_b_detail):
     supply = pd.read_csv(os.path.join(data_dir, "station_supply.csv"))
     submission = build_shedding_plan(task_b_detail, supply, feeders, safety_margin_mw)
     detail = task_b_detail.merge(submission, on="row_id", how="left")
+    # Bring the station's available_mw onto every feeder-row at that
+    # (window, station, hour) — lets the app chart total demand against
+    # capacity directly, which is the actual reason a shed decision is made.
+    detail = detail.merge(
+        supply[["window_id", "grid_station", "hour", "available_mw"]],
+        on=["window_id", "grid_station", "hour"], how="left",
+    )
     return submission, detail, safety_margin_mw
