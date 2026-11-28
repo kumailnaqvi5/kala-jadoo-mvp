@@ -5,5 +5,7 @@ streamlit_err.log
 gh_auth.log
 .streamlit/secrets.toml
 
-# Raw competition data — large, reproducible from the original zip, keeps pushes fast
-data/FEEDER-24/
+# Raw competition TRAINING data only — large, reproducible from the original
+# zip, keeps pushes fast. Test data + reference files ARE committed: the
+# deployed MVP app needs them as its bundled public demo dataset.
+data/FEEDER-24/train/
