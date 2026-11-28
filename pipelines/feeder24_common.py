@@ -105,12 +105,16 @@ def recent_demand_lookup(clean_df, max_lag_days=7):
     return overall, by_hour
 
 
-def trailing_demand_features_train(clean_df, rows_df, max_lag_days=7):
-    """TRAIN only: for every (feeder_id, date, hour) row, compute the two
-    recent-demand features using ONLY the `max_lag_days` strictly before that
-    row's date (never including the row's own day) — mirrors exactly what a
-    7-day test history window can see, so train and test features are built
-    the same way."""
+def trailing_demand_features_train(
+    clean_df, rows_df, max_lag_days=7, value_col="load",
+    out_names=("recent_mean_load", "recent_same_hour_mean"),
+):
+    """TRAIN only: for every (feeder_id, date, hour) row, compute two trailing
+    features over ONLY the `max_lag_days` strictly before that row's date
+    (never including the row's own day) — mirrors exactly what a 7-day test
+    history window can see, so train and test features are built the same
+    way. Generic over `value_col` so the same logic covers both recent demand
+    (load) and recent voltage (voltage_kv) without duplicating the loop."""
     clean_df = clean_df.sort_values("ts")
     out_overall = []
     out_hour = []
@@ -123,12 +127,47 @@ def trailing_demand_features_train(clean_df, rows_df, max_lag_days=7):
             if len(win) == 0:
                 out_overall.append((feeder, d, np.nan))
                 continue
-            out_overall.append((feeder, d, win["load"].mean()))
+            out_overall.append((feeder, d, win[value_col].mean()))
             for h, grp in win.groupby(win.index.hour):
-                out_hour.append((feeder, d, h, grp["load"].mean()))
-    overall_df = pd.DataFrame(out_overall, columns=["feeder_id", "date", "recent_mean_load"])
-    hour_df = pd.DataFrame(out_hour, columns=["feeder_id", "date", "hour", "recent_same_hour_mean"])
+                out_hour.append((feeder, d, h, grp[value_col].mean()))
+    overall_df = pd.DataFrame(out_overall, columns=["feeder_id", "date", out_names[0]])
+    hour_df = pd.DataFrame(out_hour, columns=["feeder_id", "date", "hour", out_names[1]])
     return overall_df, hour_df
+
+
+def load_clean_meter_train(data_dir, feeders):
+    """Shared by every task that needs clean (non-shed/tripped/sensor-fault)
+    meter history — so the exact same cleaning rules apply everywhere, not a
+    slightly-different copy per script."""
+    meter = pd.read_csv(os.path.join(data_dir, "train/meter_readings.csv"))
+    meter["ts"] = (pd.to_datetime(meter["ts"]) + pd.Timedelta(hours=5)).dt.floor("h")
+    meter = meter.merge(feeders[["feeder_id", "capacity_mw"]], on="feeder_id", how="left")
+    meter = meter[meter["load"] <= 2 * meter["capacity_mw"]].drop(columns=["capacity_mw"])
+
+    shedding_log = pd.read_csv(os.path.join(data_dir, "train/shedding_log.csv"))
+    trip_log = pd.read_csv(os.path.join(data_dir, "train/trip_log.csv"))
+    bad_hours = shed_or_tripped_hours(shedding_log, trip_log)
+    meter["is_bad"] = meter.apply(lambda r: (r["feeder_id"], r["ts"]) in bad_hours, axis=1)
+    return meter[~meter["is_bad"]].copy()
+
+
+def load_clean_meter_test_window(data_dir, feeders):
+    """Test equivalent: cleaned per (window_id, feeder_id, ts), using only
+    that window's own 7-day history — same cleaning rules, scoped per window
+    since each test window's history is independent of the others."""
+    meter = pd.read_csv(os.path.join(data_dir, "test/meter_readings.csv"))
+    meter["ts"] = (pd.to_datetime(meter["ts"]) + pd.Timedelta(hours=5)).dt.floor("h")
+    meter = meter.merge(feeders[["feeder_id", "capacity_mw"]], on="feeder_id", how="left")
+    meter = meter[meter["load"] <= 2 * meter["capacity_mw"]].drop(columns=["capacity_mw"])
+
+    shedding_log = pd.read_csv(os.path.join(data_dir, "test/shedding_log.csv"))
+    trip_log = pd.read_csv(os.path.join(data_dir, "test/trip_log.csv"))
+    bad_hours = set()
+    for window_id, grp in shedding_log.groupby("window_id"):
+        for feeder, hour in shed_or_tripped_hours(grp, trip_log[trip_log.window_id == window_id]):
+            bad_hours.add((window_id, feeder, hour))
+    meter["is_bad"] = meter.apply(lambda r: (r["window_id"], r["feeder_id"], r["ts"]) in bad_hours, axis=1)
+    return meter[~meter["is_bad"]].copy()
 
 
 def shed_or_tripped_hours(shedding_log_df, trip_log_df, date_format=None):

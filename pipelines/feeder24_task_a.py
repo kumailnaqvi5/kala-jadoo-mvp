@@ -11,6 +11,7 @@ import os
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier, VotingClassifier
 from sklearn.impute import SimpleImputer
@@ -22,7 +23,10 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from feeder24_common import (
     load_calendar,
+    load_clean_meter_test_window,
+    load_clean_meter_train,
     load_feeders,
+    trailing_demand_features_train,
     trailing_trip_counts_train,
     trips_in_window,
     weather_block_features,
@@ -66,31 +70,54 @@ train_weather_blk = weather_block_features(train_weather)
 train_trip_log = pd.read_csv(os.path.join(DATA_DIR, "train/trip_log.csv"))
 trailing = trailing_trip_counts_train(train_trip_log, feeders["feeder_id"].unique(), train_labels["date"])
 
+# Recent load + voltage features — reusing the exact same cleaned-meter logic
+# Task B relies on (same shed/trip/sensor-fault exclusion, same trailing-7-day
+# window), so both tasks see a consistent picture of "recent" and neither
+# leaks beyond what a real test window provides.
+print("\nBuilding recent load + voltage features for Task A (reuses Task B's cleaning logic)...")
+clean_meter = load_clean_meter_train(DATA_DIR, feeders)
+recent_load, _ = trailing_demand_features_train(clean_meter, train_labels, value_col="load")
+recent_voltage, _ = trailing_demand_features_train(
+    clean_meter, train_labels, value_col="voltage_kv",
+    out_names=("recent_mean_voltage", "_unused_same_hour_voltage"),
+)
+print("Done.")
+
 train_feat = (
     train_labels.merge(feeders, on="feeder_id", how="left")
     .merge(calendar, on="date", how="left")
     .merge(train_weather_blk, on=["date", "block"], how="left")
     .merge(trailing, on=["feeder_id", "date"], how="left")
+    .merge(recent_load, on=["feeder_id", "date"], how="left")
+    .merge(recent_voltage, on=["feeder_id", "date"], how="left")
 )
 train_feat["is_holiday"] = train_feat["is_holiday"].fillna(0)
 train_feat["ramadan"] = train_feat["ramadan"].fillna(0)
 train_feat["trips_recent"] = train_feat["trips_recent"].fillna(0)
+train_feat["recent_mean_load"] = train_feat["recent_mean_load"].fillna(
+    train_feat.groupby("feeder_id")["recent_mean_load"].transform("mean")
+)
+train_feat["recent_mean_voltage"] = train_feat["recent_mean_voltage"].fillna(
+    train_feat.groupby("feeder_id")["recent_mean_voltage"].transform("mean")
+)
+train_feat["loading_ratio"] = train_feat["recent_mean_load"] / train_feat["capacity_mw"]
 
 print("Train feature table shape:", train_feat.shape)
 print("Missing values:\n", train_feat.isna().sum()[train_feat.isna().sum() > 0])
 
 FEATURE_COLS = [
     "block", "complaints_24h", "trips_recent",
-    "grid_station", "category", "critical", "capacity_mw", "transformer_age_years",
+    "feeder_id", "grid_station", "category", "critical", "capacity_mw", "transformer_age_years",
     "loss_band", "priority_weight", "is_holiday", "ramadan",
     "temp_mean", "temp_max", "humidity_mean", "wind_mean", "wind_max", "rain_sum", "cloud_mean",
+    "recent_mean_load", "recent_mean_voltage", "loading_ratio",
 ]
 NUMERIC = [
     "complaints_24h", "trips_recent", "capacity_mw", "transformer_age_years", "priority_weight",
     "is_holiday", "ramadan", "temp_mean", "temp_max", "humidity_mean", "wind_mean", "wind_max",
-    "rain_sum", "cloud_mean",
+    "rain_sum", "cloud_mean", "recent_mean_load", "recent_mean_voltage", "loading_ratio",
 ]
-CATEGORICAL = ["block", "grid_station", "category", "critical", "loss_band"]
+CATEGORICAL = ["block", "feeder_id", "grid_station", "category", "critical", "loss_band"]
 
 X = train_feat[FEATURE_COLS]
 y = train_feat["trip"]
@@ -144,10 +171,15 @@ candidates = [
     ("Ensemble (RF + GB)", ensemble_cv, ensemble),
 ]
 candidates.sort(key=lambda c: c[1], reverse=True)
-winner_name, winner_cv, winner_model = candidates[0]
+winner_name, winner_cv, winner_model_raw = candidates[0]
 print("\nModel comparison (3-fold CV ROC-AUC, train-period only):")
 for name, score, _ in candidates:
     print(f"  {name}: {score:.3f}")
+
+# Tried isotonic calibration here; reverted — on this dataset size/imbalance
+# it skewed the cut-off-based flagging rate (predicted trip rate ~21% vs a
+# true ~8%) without improving AUC or F1, so raw probabilities are used as-is.
+winner_model = winner_model_raw
 
 # ---------------------------------------------------------------------------
 # 4. VALIDATE ON THE HELD-OUT TIME SLICE
@@ -177,7 +209,7 @@ print("Top features:", top_features)
 # practice once validation has confirmed the methodology: no reason to hold
 # data back from the model that will actually generate graded predictions.
 # ---------------------------------------------------------------------------
-final_model = candidates[0][2]
+final_model = clone(winner_model_raw)
 final_model.fit(X, y)
 
 # ---------------------------------------------------------------------------
@@ -192,15 +224,33 @@ test_weather_blk = weather_block_features(test_weather)
 test_trip_log = pd.read_csv(os.path.join(DATA_DIR, "test/trip_log.csv"))
 test_trailing = trips_in_window(test_trip_log, ["window_id", "feeder_id"])
 
+test_clean_meter = load_clean_meter_test_window(DATA_DIR, feeders)
+test_recent_load = (
+    test_clean_meter.groupby(["window_id", "feeder_id"])["load"].mean().rename("recent_mean_load").reset_index()
+)
+test_recent_voltage = (
+    test_clean_meter.groupby(["window_id", "feeder_id"])["voltage_kv"].mean()
+    .rename("recent_mean_voltage").reset_index()
+)
+
 test_feat = (
     test_rows.merge(feeders, on="feeder_id", how="left")
     .merge(calendar, on="date", how="left")
     .merge(test_weather_blk, on=["date", "block"], how="left")
     .merge(test_trailing, on=["window_id", "feeder_id"], how="left")
+    .merge(test_recent_load, on=["window_id", "feeder_id"], how="left")
+    .merge(test_recent_voltage, on=["window_id", "feeder_id"], how="left")
 )
 test_feat["is_holiday"] = test_feat["is_holiday"].fillna(0)
 test_feat["ramadan"] = test_feat["ramadan"].fillna(0)
 test_feat["trips_recent"] = test_feat["trips_recent"].fillna(0)
+test_feat["recent_mean_load"] = test_feat["recent_mean_load"].fillna(
+    test_feat.groupby("feeder_id")["recent_mean_load"].transform("mean")
+)
+test_feat["recent_mean_voltage"] = test_feat["recent_mean_voltage"].fillna(
+    test_feat.groupby("feeder_id")["recent_mean_voltage"].transform("mean")
+)
+test_feat["loading_ratio"] = test_feat["recent_mean_load"] / test_feat["capacity_mw"]
 
 missing = test_feat[FEATURE_COLS].isna().sum()
 if missing.sum() > 0:

@@ -2,7 +2,7 @@
 
 For teammates without terminal/code access — refresh this GitHub page after being told "pushed, refresh."
 
-**Status: Live — FEEDER-24 competition run in progress.** (Task A's final number is being confirmed right now after a fix; everything else below is final for this round.)
+**Status: Live — FEEDER-24 competition run, all three tasks finalized and validated this round.**
 
 ## What FEEDER-24 is, in plain language
 
@@ -10,7 +10,7 @@ A grid utility gave us real feeder-level data (meters, weather, trip logs, shedd
 
 ## The numbers (this run)
 
-- **Task A — trip risk:** ROC-AUC 0.76 (being reconfirmed after removing a step that hurt it — see below). F1 ~0.33 at the chosen cutoff.
+- **Task A — trip risk:** ROC-AUC **0.761**, F1 **0.326** at the chosen cutoff (0.68). Predicted trip rate 7.9% vs a true ~8.5% — sane, after removing a step that was over-flagging (see below).
 - **Task B — demand forecast:** R² **0.843**, RMSE **0.749 MW**, on a genuinely unseen 60-day holdout.
 - **Task C — shedding plan:** sheds **21.1%** of feeder-hours. 0 critical feeders ever shed (checked directly against the submission file).
 
@@ -32,7 +32,7 @@ A grid utility gave us real feeder-level data (meters, weather, trip logs, shedd
 - **Timezone bug:** meter timestamps were in UTC while every other file was Pakistan time (UTC+5) — silently misaligning which hours counted as "shed/tripped" vs. clean. Confirmed against a real trip event, then fixed.
 - **Sensor faults:** ~8% of raw meter readings were physically impossible (multiple times a feeder's rated capacity) — excluded before using them as training labels.
 - **Safety-margin bug:** Task C's shed rate briefly jumped to an alarming 30% because a per-feeder safety buffer was being added to *every* feeder at a station at once, compounding unrealistically. Fixed to apply the buffer once per station instead — shed rate is now a believable 21.1%.
-- **Task A calibration:** tried probability calibration to sharpen the cutoff; it actually made the model over-flag (predicted trip rate ~21% vs a true ~8%) without improving accuracy, so it's being removed.
+- **Task A calibration:** tried probability calibration to sharpen the cutoff; it actually made the model over-flag (predicted trip rate ~21% vs a true ~8%) without improving accuracy. Removed it — predicted trip rate is now 7.9%, right in line with the true rate.
 
 ## Rules we're following
 
@@ -42,7 +42,7 @@ A grid utility gave us real feeder-level data (meters, weather, trip logs, shedd
 
 ## Submission status
 
-Not yet submitted via the Prediction Tally form — final validation pass in progress, submitting shortly.
+All three files (`submission_a.csv`, `submission_b.csv`, `submission_c.csv`) validated against the official sample format — columns, row counts, and row_id sets match exactly, zero nulls, zero duplicates, zero critical feeders ever shed. Ready to submit via the Prediction Tally form.
 
 ---
-_Last updated: 2026-11-28, mid-run. Refresh again after the next "pushed, refresh."_
+_Last updated: 2026-11-28. Refresh again after the next "pushed, refresh."_

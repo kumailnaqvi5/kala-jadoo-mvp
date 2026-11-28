@@ -175,6 +175,38 @@ winner_name, winner_r2, winner_rmse, winner_model = candidates[0]
 print(f"\nWinner: {winner_name} (validation R2={winner_r2:.3f}, RMSE={winner_rmse:.3f} MW)")
 
 # ---------------------------------------------------------------------------
+# 3b. SAFETY MARGIN FOR TASK C — there's no historical station_supply.csv at
+# all (verified: train/ has no such file), so a true historical cost-replay
+# backtest isn't buildable from the given data. Instead, measure how much we
+# actually under-predict on real validation data, and use that (not a guess)
+# as the buffer Task C applies to its planning view of demand. Submission B
+# itself stays the unbiased point estimate — this margin is for Task C only.
+#
+# Computed at the STATION-HOUR TOTAL level, not per feeder: individual
+# feeders' errors partly cancel (some over-predicted, some under, at any
+# given hour) — a per-feeder margin applied to every feeder at a station
+# simultaneously assumes they're all at their worst case at once, which
+# massively overstates real aggregate risk (first attempt at this nearly
+# doubled the shed rate). A station-total margin reflects that cancellation
+# directly, since it's measured on the sums, not the individual feeders.
+winner_val_pred = winner_model.predict(X_val)
+val_grid_station = train_feat.loc[is_val, "grid_station"].reset_index(drop=True)
+val_date = train_feat.loc[is_val, "date"].reset_index(drop=True)
+val_hour = train_feat.loc[is_val, "hour"].reset_index(drop=True)
+station_level = pd.DataFrame({
+    "grid_station": val_grid_station, "date": val_date, "hour": val_hour,
+    "actual": y_val.values, "predicted": winner_val_pred,
+}).groupby(["grid_station", "date", "hour"]).sum(numeric_only=True)
+station_residuals = station_level["actual"] - station_level["predicted"]
+station_underpredictions = station_residuals[station_residuals > 0]
+safety_margin_mw = (
+    float(np.percentile(station_underpredictions, 85)) if len(station_underpredictions) > 0 else 0.0
+)
+print(f"\nSafety margin for Task C (85th percentile of validation under-prediction): {safety_margin_mw:.3f} MW")
+with open(os.path.join(MODEL_OUT_DIR, "safety_margin_mw.txt"), "w") as f:
+    f.write(str(safety_margin_mw))
+
+# ---------------------------------------------------------------------------
 # 4. EXPLAINABILITY
 # ---------------------------------------------------------------------------
 perm = permutation_importance(winner_model, X_val, y_val, scoring="r2", n_repeats=3, random_state=42, n_jobs=1)

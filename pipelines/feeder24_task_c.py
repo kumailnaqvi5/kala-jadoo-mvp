@@ -31,6 +31,16 @@ critical_set = set(feeders.loc[feeders["critical"] == 1, "feeder_id"])
 priority = feeders.set_index("feeder_id")["priority_weight"].to_dict()
 station_of = feeders.set_index("feeder_id")["grid_station"].to_dict()
 
+# Safety margin: measured from Task B's own validation under-prediction (85th
+# percentile), not a guessed number. No historical station_supply.csv exists
+# to backtest a true cost replay, so this is the data-grounded alternative —
+# applied only to THIS planning step, never to the submission_b.csv forecast
+# itself (which stays the unbiased point estimate it's actually scored on).
+margin_path = "models/feeder24_task_b/safety_margin_mw.txt"
+with open(margin_path) as f:
+    SAFETY_MARGIN_MW = float(f.read().strip())
+print(f"Applying Task B's measured safety margin to planning: +{SAFETY_MARGIN_MW:.3f} MW per station-hour total")
+
 forecast = pd.read_csv(FORECAST_PATH)
 forecast["date"] = pd.to_datetime(forecast["date"])
 supply = pd.read_csv(os.path.join(DATA_DIR, "test/station_supply.csv"))
@@ -66,7 +76,11 @@ for window_id, win_forecast in forecast.groupby("window_id"):
                     base = base * (1 + SURGE_FACTOR * min(k, SURGE_CAP_HOURS))
                 effective_demand[f] = base
 
-            total_if_all_on = sum(effective_demand.values())
+            # Margin applied once, to the station TOTAL, not per feeder — this
+            # reflects that individual feeders' forecast errors partly cancel
+            # out in aggregate, rather than assuming every feeder is
+            # simultaneously at its own worst-case under-prediction.
+            total_if_all_on = sum(effective_demand.values()) + SAFETY_MARGIN_MW
 
             if total_if_all_on <= available:
                 chosen_shed = set()
