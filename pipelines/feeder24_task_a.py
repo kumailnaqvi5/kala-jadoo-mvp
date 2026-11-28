@@ -1,0 +1,206 @@
+"""
+FEEDER-24 — Task A: trip risk classification.
+
+For every (feeder, target day, 6h block), predict trip_prob and trip_flag.
+Scored: ROC-AUC on trip_prob, F1 on trip_flag (cut-off chosen by us, before
+seeing any test/scoreboard result — never tuned against it).
+"""
+
+import os
+
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier, VotingClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import f1_score, roc_auc_score
+from sklearn.model_selection import GridSearchCV, cross_val_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+from feeder24_common import (
+    load_calendar,
+    load_feeders,
+    trailing_trip_counts_train,
+    trips_in_window,
+    weather_block_features,
+)
+
+DATA_DIR = "data/FEEDER-24"
+MODEL_OUT_DIR = "models/feeder24_task_a"
+os.makedirs(MODEL_OUT_DIR, exist_ok=True)
+
+# ---------------------------------------------------------------------------
+# 1. LOAD + BUILD FEATURES — TRAIN
+# ---------------------------------------------------------------------------
+feeders = load_feeders()
+calendar = load_calendar()
+
+train_labels = pd.read_csv(os.path.join(DATA_DIR, "train/task_a_labels.csv"))
+train_labels["date"] = pd.to_datetime(train_labels["date"])
+
+train_weather = pd.read_csv(os.path.join(DATA_DIR, "train/weather.csv"))
+train_weather_blk = weather_block_features(train_weather)
+
+train_trip_log = pd.read_csv(os.path.join(DATA_DIR, "train/trip_log.csv"))
+trailing = trailing_trip_counts_train(train_trip_log, feeders["feeder_id"].unique(), train_labels["date"])
+
+train_feat = (
+    train_labels.merge(feeders, on="feeder_id", how="left")
+    .merge(calendar, on="date", how="left")
+    .merge(train_weather_blk, on=["date", "block"], how="left")
+    .merge(trailing, on=["feeder_id", "date"], how="left")
+)
+train_feat["is_holiday"] = train_feat["is_holiday"].fillna(0)
+train_feat["ramadan"] = train_feat["ramadan"].fillna(0)
+train_feat["trips_recent"] = train_feat["trips_recent"].fillna(0)
+
+print("Train feature table shape:", train_feat.shape)
+print("Missing values:\n", train_feat.isna().sum()[train_feat.isna().sum() > 0])
+
+FEATURE_COLS = [
+    "block", "complaints_24h", "trips_recent",
+    "grid_station", "category", "critical", "capacity_mw", "transformer_age_years",
+    "loss_band", "priority_weight", "is_holiday", "ramadan",
+    "temp_mean", "temp_max", "humidity_mean", "wind_mean", "wind_max", "rain_sum", "cloud_mean",
+]
+NUMERIC = [
+    "complaints_24h", "trips_recent", "capacity_mw", "transformer_age_years", "priority_weight",
+    "is_holiday", "ramadan", "temp_mean", "temp_max", "humidity_mean", "wind_mean", "wind_max",
+    "rain_sum", "cloud_mean",
+]
+CATEGORICAL = ["block", "grid_station", "category", "critical", "loss_band"]
+
+X = train_feat[FEATURE_COLS]
+y = train_feat["trip"]
+
+# ---------------------------------------------------------------------------
+# 2. TIME-BASED TRAIN / VALIDATION SPLIT — never shuffle a time series
+# ---------------------------------------------------------------------------
+cutoff = train_feat["date"].max() - pd.Timedelta(days=60)
+is_val = train_feat["date"] > cutoff
+X_train, X_val = X[~is_val], X[is_val]
+y_train, y_val = y[~is_val], y[is_val]
+print(f"\nTrain: {len(X_train)} (up to {cutoff.date()})  Validation: {len(X_val)} (after)")
+print(f"Validation trip rate: {y_val.mean():.3f}")
+
+# ---------------------------------------------------------------------------
+# 3. PREPROCESSING + MODEL COMPARISON (same discipline as the practice templates)
+# ---------------------------------------------------------------------------
+preprocessor = ColumnTransformer(
+    transformers=[
+        ("num", Pipeline([("impute", SimpleImputer(strategy="median")), ("scale", StandardScaler())]), NUMERIC),
+        (
+            "cat",
+            Pipeline([
+                ("impute", SimpleImputer(strategy="most_frequent")),
+                ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+            ]),
+            CATEGORICAL,
+        ),
+    ]
+)
+
+rf = Pipeline([("prep", preprocessor), ("clf", RandomForestClassifier(random_state=42, class_weight="balanced"))])
+rf_grid = {"clf__n_estimators": [200, 300], "clf__max_depth": [8, 12], "clf__min_samples_leaf": [2, 5]}
+rf_search = GridSearchCV(rf, rf_grid, cv=3, scoring="roc_auc", n_jobs=1)
+rf_search.fit(X_train, y_train)
+
+hgb = Pipeline([("prep", preprocessor), ("clf", HistGradientBoostingClassifier(random_state=42, class_weight="balanced"))])
+hgb_grid = {"clf__max_depth": [None, 8], "clf__learning_rate": [0.05, 0.1], "clf__max_iter": [150, 250]}
+hgb_search = GridSearchCV(hgb, hgb_grid, cv=3, scoring="roc_auc", n_jobs=1)
+hgb_search.fit(X_train, y_train)
+
+ensemble = VotingClassifier(
+    estimators=[("rf", rf_search.best_estimator_), ("hgb", hgb_search.best_estimator_)], voting="soft"
+)
+ensemble_cv = cross_val_score(ensemble, X_train, y_train, cv=3, scoring="roc_auc", n_jobs=1).mean()
+ensemble.fit(X_train, y_train)
+
+candidates = [
+    ("Random Forest", rf_search.best_score_, rf_search.best_estimator_),
+    ("Gradient Boosting", hgb_search.best_score_, hgb_search.best_estimator_),
+    ("Ensemble (RF + GB)", ensemble_cv, ensemble),
+]
+candidates.sort(key=lambda c: c[1], reverse=True)
+winner_name, winner_cv, winner_model = candidates[0]
+print("\nModel comparison (3-fold CV ROC-AUC, train-period only):")
+for name, score, _ in candidates:
+    print(f"  {name}: {score:.3f}")
+
+# ---------------------------------------------------------------------------
+# 4. VALIDATE ON THE HELD-OUT TIME SLICE
+# ---------------------------------------------------------------------------
+val_proba = winner_model.predict_proba(X_val)[:, 1]
+val_auc = roc_auc_score(y_val, val_proba)
+print(f"\n{winner_name} validation ROC-AUC (last 60 days, unseen at train time): {val_auc:.3f}")
+
+# Pick the F1-maximizing cut-off on VALIDATION only — this is our one and only
+# look at a threshold choice; the real test score is never used for this.
+thresholds = np.linspace(0.05, 0.95, 37)
+f1s = [f1_score(y_val, (val_proba >= t).astype(int)) for t in thresholds]
+best_threshold = float(thresholds[int(np.argmax(f1s))])
+best_val_f1 = float(max(f1s))
+print(f"Chosen cut-off: {best_threshold:.2f} (validation F1 {best_val_f1:.3f})")
+
+# ---------------------------------------------------------------------------
+# 5. EXPLAINABILITY
+# ---------------------------------------------------------------------------
+perm = permutation_importance(winner_model, X_val, y_val, scoring="roc_auc", n_repeats=5, random_state=42, n_jobs=1)
+top_idx = perm.importances_mean.argsort()[::-1][:8]
+top_features = [FEATURE_COLS[i] for i in top_idx]
+print("Top features:", top_features)
+
+# ---------------------------------------------------------------------------
+# 6. REFIT ON ALL TRAINING DATA for the actual submission model — standard
+# practice once validation has confirmed the methodology: no reason to hold
+# data back from the model that will actually generate graded predictions.
+# ---------------------------------------------------------------------------
+final_model = candidates[0][2]
+final_model.fit(X, y)
+
+# ---------------------------------------------------------------------------
+# 7. BUILD FEATURES FOR THE REAL TEST ROWS + PREDICT
+# ---------------------------------------------------------------------------
+test_rows = pd.read_csv(os.path.join(DATA_DIR, "test/task_a_rows.csv"))
+test_rows["date"] = pd.to_datetime(test_rows["date"])
+
+test_weather = pd.read_csv(os.path.join(DATA_DIR, "test/weather.csv"))
+test_weather_blk = weather_block_features(test_weather)
+
+test_trip_log = pd.read_csv(os.path.join(DATA_DIR, "test/trip_log.csv"))
+test_trailing = trips_in_window(test_trip_log, ["window_id", "feeder_id"])
+
+test_feat = (
+    test_rows.merge(feeders, on="feeder_id", how="left")
+    .merge(calendar, on="date", how="left")
+    .merge(test_weather_blk, on=["date", "block"], how="left")
+    .merge(test_trailing, on=["window_id", "feeder_id"], how="left")
+)
+test_feat["is_holiday"] = test_feat["is_holiday"].fillna(0)
+test_feat["ramadan"] = test_feat["ramadan"].fillna(0)
+test_feat["trips_recent"] = test_feat["trips_recent"].fillna(0)
+
+missing = test_feat[FEATURE_COLS].isna().sum()
+if missing.sum() > 0:
+    print("\nWARNING — missing values in test features:\n", missing[missing > 0])
+
+X_test = test_feat[FEATURE_COLS]
+test_proba = final_model.predict_proba(X_test)[:, 1]
+test_flag = (test_proba >= best_threshold).astype(int)
+
+submission = pd.DataFrame({
+    "row_id": test_rows["row_id"],
+    "trip_prob": test_proba,
+    "trip_flag": test_flag,
+})
+os.makedirs("submissions", exist_ok=True)
+submission.to_csv("submissions/submission_a.csv", index=False)
+print(f"\nWrote submissions/submission_a.csv  shape={submission.shape}  predicted trip rate={test_flag.mean():.3f}")
+
+joblib.dump(final_model, os.path.join(MODEL_OUT_DIR, "model.joblib"))
+with open(os.path.join(MODEL_OUT_DIR, "threshold.txt"), "w") as f:
+    f.write(str(best_threshold))
+print(f"Saved model + threshold to {MODEL_OUT_DIR}/")
