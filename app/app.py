@@ -117,12 +117,18 @@ st.header("Network overview")
 oc1, oc2 = st.columns(2)
 with oc1:
     st.subheader("Trip risk by station")
-    risk_by_station = detail_a.groupby("grid_station")["trip_flag"].mean().sort_values(ascending=False)
-    st.bar_chart(risk_by_station, y_label="Predicted trip rate")
+    risk_by_station = (
+        detail_a.groupby("grid_station")["trip_flag"].mean().astype(float)
+        .sort_values(ascending=False).rename("Predicted trip rate").rename_axis("Grid station").reset_index()
+    )
+    st.bar_chart(risk_by_station, x="Grid station", y="Predicted trip rate")
 with oc2:
     st.subheader("Shed rate by station")
-    shed_by_station = detail_c.groupby("grid_station")["shed"].mean().sort_values(ascending=False)
-    st.bar_chart(shed_by_station, y_label="Fraction of feeder-hours shed")
+    shed_by_station = (
+        detail_c.groupby("grid_station")["shed"].mean().astype(float)
+        .sort_values(ascending=False).rename("Fraction of feeder-hours shed").rename_axis("Grid station").reset_index()
+    )
+    st.bar_chart(shed_by_station, x="Grid station", y="Fraction of feeder-hours shed")
 
 st.subheader("Shed rate by station and day")
 heatmap = detail_c.pivot_table(index="grid_station", columns="date", values="shed", aggfunc="mean")
@@ -163,13 +169,21 @@ with tab_a:
     view = apply_filters(detail_a).sort_values(["date", "block", "feeder_id"])
     st.dataframe(view, width="stretch", hide_index=True)
     if len(view):
-        st.bar_chart(view.groupby("block")["trip_flag"].mean(), x_label="Block", y_label="Predicted trip rate")
+        by_block = (
+            view.groupby("block")["trip_flag"].mean().astype(float)
+            .rename("Predicted trip rate").rename_axis("Block").reset_index()
+        )
+        st.bar_chart(by_block, x="Block", y="Predicted trip rate")
 
 with tab_b:
     view = apply_filters(detail_b).sort_values(["date", "hour", "feeder_id"])
     st.dataframe(view, width="stretch", hide_index=True)
     if len(view):
-        st.line_chart(view.groupby("hour")["demand_mw"].mean(), x_label="Hour", y_label="Mean forecast demand (MW)")
+        by_hour = (
+            view.groupby("hour")["demand_mw"].mean().astype(float)
+            .rename("Mean forecast demand (MW)").rename_axis("Hour").reset_index()
+        )
+        st.line_chart(by_hour, x="Hour", y="Mean forecast demand (MW)")
 
 with tab_c:
     view = apply_filters(detail_c).sort_values(["date", "hour", "feeder_id"])
@@ -179,15 +193,19 @@ with tab_c:
         st.subheader(f"Why: demand vs. available capacity — {station_filter}, {date_filter}")
         by_hour = view.groupby("hour").agg(
             **{"Forecast demand (MW)": ("demand_mw", "sum"), "Available supply (MW)": ("available_mw", "first")}
-        )
-        st.line_chart(by_hour)
+        ).astype(float).rename_axis("Hour").reset_index()
+        st.line_chart(by_hour, x="Hour", y=["Forecast demand (MW)", "Available supply (MW)"])
         shed_hours = sorted(view.loc[view["shed"] == 1, "hour"].unique())
         if shed_hours:
             st.caption(f"Feeders were shed during hour(s): {', '.join(map(str, shed_hours))}.")
         else:
             st.caption("No feeders were shed at this station on this day.")
     elif len(view):
-        st.bar_chart(view.groupby("hour")["shed"].mean(), x_label="Hour", y_label="Fraction of feeders shed")
+        by_hour = (
+            view.groupby("hour")["shed"].mean().astype(float)
+            .rename("Fraction of feeders shed").rename_axis("Hour").reset_index()
+        )
+        st.bar_chart(by_hour, x="Hour", y="Fraction of feeders shed")
         st.caption("Pick one specific station and day above to see the demand-vs-capacity chart behind the decision.")
 
 st.divider()
