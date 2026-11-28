@@ -40,6 +40,10 @@ A grid utility gave us real feeder-level data (meters, weather, trip logs, shedd
 - No hand-editing any submission number — every value comes straight out of code.
 - Cutoffs/thresholds locked in from held-out historical data, **never** tuned against the live scoreboard.
 
+## MVP app
+
+The live demo app (link in TEAM_TASKS.md) now runs the real FEEDER-24 pipeline — click **Run FEEDER-24 pipeline**, browse results by station and day, download all 3 submission files. It loads the already-trained models from `models/`; it never retrains. It also accepts a zip of a brand new test-shaped folder, to show the pipeline isn't hardcoded to one dataset.
+
 ## Submission status
 
 All three files (`submission_a.csv`, `submission_b.csv`, `submission_c.csv`) validated against the official sample format — columns, row counts, and row_id sets match exactly, zero nulls, zero duplicates, zero critical feeders ever shed. Ready to submit via the Prediction Tally form.

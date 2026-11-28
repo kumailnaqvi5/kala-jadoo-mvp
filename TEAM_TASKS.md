@@ -21,7 +21,7 @@ No login, no app, no code needed for anything on this page. Just these two links
 ## Mariam
 
 - [ ] Tonight: open both links above once, confirm they load. Check the laptop, screen visibility, and backup internet (hotspot).
-- [ ] Once the real feature names show up in the live app: pick 2-3 exact input values to type in — one that gives a clean, obviously-correct demo prediction, and one trickier case in case a judge asks "show me where it struggles."
+- [ ] The live app now runs the real FEEDER-24 pipeline: click **Run FEEDER-24 pipeline** (it uses the bundled competition test set by default), then pick 2-3 stations/days to show a judge in the "Browse by station and day" filters — one clean, boring result, and one where a feeder actually gets shed, in case a judge asks "show me where it struggles."
 - [ ] Test the live app yourself, end to end, enough times that you're genuinely comfortable driving it.
 - [ ] **You are the one who clicks through the demo in front of judges** — not Kumail. That's real ownership of a real piece.
 - [ ] During rehearsal: fire the judge Q&A cheat-sheet questions at Kumail and Kashaf, cold.

@@ -170,6 +170,96 @@ def load_clean_meter_test_window(data_dir, feeders):
     return meter[~meter["is_bad"]].copy()
 
 
+def build_shedding_plan(
+    forecast, supply, feeders, safety_margin_mw,
+    surge_factor=0.12, surge_cap_hours=3, daily_limit_hours=6, consecutive_limit_hours=2,
+):
+    """Shared greedy shedding-plan logic for Task C — used by both the
+    training/submission script (feeder24_task_c.py) and the MVP app's
+    inference path, so there's exactly one copy of this decision logic.
+
+    `forecast` needs columns: window_id, feeder_id, hour, row_id, demand_mw.
+    `supply` needs columns: window_id, grid_station, hour, available_mw.
+    `feeders` needs columns: feeder_id, critical, priority_weight, grid_station.
+    Returns a DataFrame with columns row_id, shed.
+    """
+    critical_set = set(feeders.loc[feeders["critical"] == 1, "feeder_id"])
+    priority = feeders.set_index("feeder_id")["priority_weight"].to_dict()
+    station_of = feeders.set_index("feeder_id")["grid_station"].to_dict()
+
+    decisions = []
+
+    for window_id, win_forecast in forecast.groupby("window_id"):
+        win_forecast = win_forecast.sort_values("hour")
+        win_supply = supply[supply["window_id"] == window_id].set_index(["grid_station", "hour"])["available_mw"]
+
+        consecutive_off = {f: 0 for f in win_forecast["feeder_id"].unique()}
+        daily_off = {f: 0 for f in win_forecast["feeder_id"].unique()}
+        row_id_by_feeder_hour = win_forecast.set_index(["feeder_id", "hour"])["row_id"].to_dict()
+        demand_by_feeder_hour = win_forecast.set_index(["feeder_id", "hour"])["demand_mw"].to_dict()
+
+        shed_this_window = {}
+
+        for hour in range(24):
+            feeders_here = win_forecast[win_forecast["hour"] == hour]["feeder_id"].unique()
+            by_station = {}
+            for f in feeders_here:
+                by_station.setdefault(station_of.get(f), []).append(f)
+
+            for station, flist in by_station.items():
+                available = win_supply.get((station, hour), float("inf"))
+
+                effective_demand = {}
+                for f in flist:
+                    base = demand_by_feeder_hour.get((f, hour), 0.0)
+                    k = consecutive_off[f]
+                    if k > 0:  # coming back from a shed streak this hour
+                        base = base * (1 + surge_factor * min(k, surge_cap_hours))
+                    effective_demand[f] = base
+
+                # Margin applied once, to the station TOTAL, not per feeder —
+                # see feeder24_task_b.py's safety-margin comment for why.
+                total_if_all_on = sum(effective_demand.values()) + safety_margin_mw
+
+                if total_if_all_on <= available:
+                    chosen_shed = set()
+                else:
+                    need_to_cut = total_if_all_on - available
+                    sheddable = [f for f in flist if f not in critical_set]
+
+                    def sort_key(f):
+                        near_limit = (
+                            daily_off[f] >= daily_limit_hours or consecutive_off[f] >= consecutive_limit_hours
+                        )
+                        return (near_limit, priority.get(f, 1.0), -effective_demand[f])
+
+                    sheddable.sort(key=sort_key)
+
+                    chosen_shed = set()
+                    cut_so_far = 0.0
+                    for f in sheddable:
+                        if cut_so_far >= need_to_cut:
+                            break
+                        chosen_shed.add(f)
+                        cut_so_far += effective_demand[f]
+
+                for f in flist:
+                    is_shed = f in chosen_shed
+                    shed_this_window[(f, hour)] = int(is_shed)
+                    if is_shed:
+                        consecutive_off[f] += 1
+                        daily_off[f] += 1
+                    else:
+                        consecutive_off[f] = 0
+
+        for (f, hour), shed_val in shed_this_window.items():
+            row_id = row_id_by_feeder_hour.get((f, hour))
+            if row_id is not None:
+                decisions.append((row_id, shed_val))
+
+    return pd.DataFrame(decisions, columns=["row_id", "shed"]).sort_values("row_id").reset_index(drop=True)
+
+
 def shed_or_tripped_hours(shedding_log_df, trip_log_df, date_format=None):
     """Build a set of (feeder_id, hour_timestamp) pairs that were NOT fully
     energised — used to exclude censored meter readings from Task B's

@@ -1,231 +1,152 @@
 """
-The demo app judges will click through. It reads whatever model + metadata
-pipelines/*.py last saved into models/, and builds an input form automatically
-from the feature names — so the FUNCTIONAL part of this file does NOT need to
-change on competition day, no matter what the real dataset's columns are.
+FEEDER-24 MVP — Kala Jadoo Developers.
 
-The 3D hero + theming below are purely cosmetic and sit on top of that same
-functional flow — if anything about the visuals misbehaves, the prediction
-form still works on its own.
+Runs the already-trained Task A/B/C models (loaded from models/) on a
+test-shaped data folder: no retraining, no hand-edited numbers. Defaults to
+the bundled competition test set; a judge or teammate can instead upload a
+zip of a new test-shaped folder to confirm the pipeline isn't hardcoded to
+one dataset. See MODEL_CARD.md for full methodology.
 
 Run with:  streamlit run app/app.py
 """
 
 import sys
+import tempfile
+import zipfile
 from pathlib import Path
 
+import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 
-sys.path.append(str(Path(__file__).parent))
-from predict import load_metadata, load_model, model_is_ready, predict
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.append(str(ROOT / "pipelines"))
+import feeder24_inference as inf  # noqa: E402
 
-ASSETS_DIR = Path(__file__).parent / "assets"
+st.set_page_config(page_title="FEEDER-24 — Kala Jadoo Developers", page_icon="⚡", layout="wide")
 
-st.set_page_config(page_title="Kala Jadoo Developers — ML MVP", page_icon="✨", layout="centered")
-
-# ---------------------------------------------------------------------------
-# BRAND THEME — dark canvas, vibrant multi-color gradient system (violet /
-# magenta / cyan / amber) for borders, text, and glow. Swap the hexes for an
-# exact UET Lahore brand palette later if you get one.
-# ---------------------------------------------------------------------------
-st.markdown(
-    """
-    <style>
-    @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&display=swap');
-
-    :root {
-        --bg: #05060a;
-        --violet: #8b5cf6;
-        --magenta: #ec4899;
-        --cyan: #22d3ee;
-        --amber: #fbbf24;
-        --ink: #f5f3ff;
-        --muted: #a3a8c3;
-        --grad: linear-gradient(135deg, var(--violet), var(--magenta) 50%, var(--cyan));
-    }
-
-    .stApp {
-        background: var(--bg);
-        font-family: 'Inter', sans-serif;
-        color: var(--ink);
-        position: relative;
-        overflow-x: hidden;
-    }
-    #MainMenu, footer { visibility: hidden; }
-
-    /* Drifting color blobs behind everything — vibrant but blurred, so text stays readable */
-    .glow-blob {
-        position: fixed; border-radius: 50%; filter: blur(90px); z-index: 0; pointer-events: none;
-    }
-    .glow-blob.b1 { width: 420px; height: 420px; top: -120px; left: -100px; background: var(--violet); opacity: 0.35; animation: float1 16s ease-in-out infinite; }
-    .glow-blob.b2 { width: 380px; height: 380px; top: 30%; right: -140px; background: var(--magenta); opacity: 0.3; animation: float2 20s ease-in-out infinite; }
-    .glow-blob.b3 { width: 360px; height: 360px; bottom: -140px; left: 20%; background: var(--cyan); opacity: 0.28; animation: float3 18s ease-in-out infinite; }
-    @keyframes float1 { 0%,100% { transform: translate(0,0); } 50% { transform: translate(60px, 40px); } }
-    @keyframes float2 { 0%,100% { transform: translate(0,0); } 50% { transform: translate(-50px, 60px); } }
-    @keyframes float3 { 0%,100% { transform: translate(0,0); } 50% { transform: translate(40px, -50px); } }
-
-    .stApp > header, .stApp [data-testid="stAppViewContainer"], .block-container { position: relative; z-index: 1; }
-
-    h1, h2, h3, h4 {
-        font-family: 'Space Grotesk', sans-serif !important;
-        color: var(--ink) !important;
-        font-weight: 700 !important;
-        letter-spacing: 0.3px;
-    }
-    h3 {
-        background: var(--grad);
-        -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
-    }
-
-    /* Gradient-border glass cards via double background (padding-box + border-box) */
-    .brand-card, div[data-testid="stForm"], div[data-testid="stMetric"] {
-        background:
-            linear-gradient(rgba(10,8,20,0.75), rgba(10,8,20,0.75)) padding-box,
-            var(--grad) border-box;
-        border: 1px solid transparent;
-        border-radius: 16px;
-        backdrop-filter: blur(12px);
-        transition: transform 0.25s ease, box-shadow 0.25s ease;
-    }
-    .brand-card { padding: 1.3rem 1.5rem; margin-bottom: 1rem; }
-    .brand-card:hover, div[data-testid="stMetric"]:hover {
-        transform: translateY(-3px);
-        box-shadow: 0 10px 30px rgba(139, 92, 246, 0.25);
-    }
-    div[data-testid="stMetric"] { padding: 0.6rem 0.9rem; }
-    div[data-testid="stMetricLabel"] { color: var(--cyan) !important; }
-
-    div[data-testid="stForm"] { padding: 1.6rem 1.6rem 1.2rem; }
-
-    /* Numbered gradient badge in front of every input row, so the form reads as
-       a designed sequence rather than a plain stacked list */
-    div[data-testid="stForm"] { counter-reset: field; }
-    div[data-testid="stForm"] div[data-testid="stNumberInput"],
-    div[data-testid="stForm"] div[data-testid="stSelectbox"],
-    div[data-testid="stForm"] div[data-testid="stTextInput"] {
-        counter-increment: field;
-        position: relative;
-        padding-left: 2.6rem;
-        margin-bottom: 1.1rem;
-        transition: transform 0.2s ease;
-    }
-    div[data-testid="stForm"] div[data-testid="stNumberInput"]:hover,
-    div[data-testid="stForm"] div[data-testid="stSelectbox"]:hover,
-    div[data-testid="stForm"] div[data-testid="stTextInput"]:hover {
-        transform: translateX(3px);
-    }
-    div[data-testid="stForm"] div[data-testid="stNumberInput"]::before,
-    div[data-testid="stForm"] div[data-testid="stSelectbox"]::before,
-    div[data-testid="stForm"] div[data-testid="stTextInput"]::before {
-        content: counter(field);
-        position: absolute; left: 0; top: 50%; transform: translateY(-50%);
-        width: 1.8rem; height: 1.8rem; border-radius: 50%;
-        background: var(--grad);
-        color: #0a0612; font-weight: 700; font-size: 0.8rem;
-        display: flex; align-items: center; justify-content: center;
-        box-shadow: 0 0 14px rgba(236, 72, 153, 0.45);
-    }
-
-    .stButton button, .stFormSubmitButton button {
-        background: var(--grad);
-        background-size: 200% 200%;
-        color: #0a0612;
-        font-weight: 700;
-        border: none;
-        border-radius: 10px;
-        padding: 0.55rem 1.6rem;
-        transition: transform 0.15s ease, box-shadow 0.15s ease, background-position 0.4s ease;
-    }
-    .stButton button:hover, .stFormSubmitButton button:hover {
-        transform: translateY(-1px) scale(1.03);
-        box-shadow: 0 8px 26px rgba(236, 72, 153, 0.45);
-        background-position: 100% 50%;
-        color: #0a0612;
-    }
-    .stButton button:active, .stFormSubmitButton button:active {
-        transform: scale(0.97);
-    }
-
-    /* Custom result reveal replaces the default flat st.success box */
-    .result-card {
-        background: var(--grad);
-        border-radius: 16px;
-        padding: 1.4rem 1.6rem;
-        margin-top: 0.6rem;
-        box-shadow: 0 12px 36px rgba(139, 92, 246, 0.35);
-        animation: pop 0.35s ease-out;
-    }
-    .result-card .label { color: #0a0612; font-size: 0.85rem; font-weight: 600; letter-spacing: 1px; text-transform: uppercase; opacity: 0.75; }
-    .result-card .value { color: #0a0612; font-size: clamp(1.8rem, 4vw, 2.6rem); font-weight: 700; font-family: 'Space Grotesk', sans-serif; }
-    @keyframes pop { from { transform: scale(0.92); opacity: 0; } to { transform: scale(1); opacity: 1; } }
-    </style>
-    <div class="glow-blob b1"></div>
-    <div class="glow-blob b2"></div>
-    <div class="glow-blob b3"></div>
-    """,
-    unsafe_allow_html=True,
+st.title("⚡ FEEDER-24: Trip Risk, Demand Forecast & Shedding Plan")
+st.caption(
+    "Loads the already-trained models from `models/` and runs them on a test-shaped data "
+    "folder — no retraining, nothing hand-edited. Methodology and validation numbers are in "
+    "MODEL_CARD.md."
 )
 
-# ---------------------------------------------------------------------------
-# 3D HERO — lightweight Three.js scene (capped particle count + pixel ratio,
-# pauses when tab is hidden) so it stays usable on modest laptops.
-# ---------------------------------------------------------------------------
-components.html((ASSETS_DIR / "hero_3d.html").read_text(), height=320, scrolling=False)
+DEFAULT_DIR = str(ROOT / "data" / "FEEDER-24" / "test")
 
-if not model_is_ready():
-    st.warning(
-        "No trained model found yet. Run one of the pipeline scripts first, e.g.:\n\n"
-        "`python pipelines/classification_template.py`\n\n"
-        "or\n\n"
-        "`python pipelines/regression_template.py`"
+if "data_dir" not in st.session_state:
+    st.session_state["data_dir"] = DEFAULT_DIR
+if "results" not in st.session_state:
+    st.session_state["results"] = None
+
+with st.sidebar:
+    st.header("Data source")
+    source = st.radio(
+        "Run on:",
+        ["Bundled competition test set", "Upload a new test-shaped folder (.zip)"],
     )
+    if source.startswith("Upload"):
+        st.caption(
+            "Zip must contain, at its top level: task_a_rows.csv, task_b_rows.csv, "
+            "meter_readings.csv, weather.csv, trip_log.csv, shedding_log.csv, "
+            "station_supply.csv"
+        )
+        upload = st.file_uploader("Test-shaped folder (.zip)", type="zip")
+        if upload is not None:
+            extract_dir = Path(tempfile.mkdtemp(prefix="feeder24_upload_"))
+            with zipfile.ZipFile(upload) as zf:
+                zf.extractall(extract_dir)
+            entries = list(extract_dir.iterdir())
+            if len(entries) == 1 and entries[0].is_dir():
+                extract_dir = entries[0]
+            st.session_state["data_dir"] = str(extract_dir)
+    else:
+        st.session_state["data_dir"] = DEFAULT_DIR
+
+    data_dir = st.session_state["data_dir"]
+    st.caption(f"Using folder:\n`{data_dir}`")
+
+missing = inf.check_data_folder(data_dir)
+if missing:
+    st.error(f"This folder is missing required files: {', '.join(missing)}")
     st.stop()
 
-metadata = load_metadata()
-model = load_model()
+run = st.button("Run FEEDER-24 pipeline", type="primary")
 
-st.markdown('<div class="brand-card">', unsafe_allow_html=True)
-st.subheader(f"Task type: {metadata['task_type'].capitalize()}")
-cols = st.columns(2)
-if "test_accuracy" in metadata:
-    cols[0].metric("Test accuracy", f"{metadata['test_accuracy']:.1%}")
-    cols[1].metric("Test F1", f"{metadata['test_f1']:.3f}")
-if "test_r2" in metadata:
-    cols[0].metric("Test R2", f"{metadata['test_r2']:.3f}")
-    cols[1].metric("Test RMSE", f"{metadata['test_rmse']:.3f}")
-st.markdown("</div>", unsafe_allow_html=True)
+if run:
+    with st.spinner("Task A — trip risk..."):
+        sub_a, detail_a = inf.run_task_a(data_dir)
+    with st.spinner("Task B — demand forecast..."):
+        sub_b, detail_b = inf.run_task_b(data_dir)
+    with st.spinner("Task C — shedding plan..."):
+        sub_c, detail_c, margin = inf.run_task_c(data_dir, detail_b)
+    st.session_state["results"] = {
+        "sub_a": sub_a, "detail_a": detail_a,
+        "sub_b": sub_b, "detail_b": detail_b,
+        "sub_c": sub_c, "detail_c": detail_c,
+        "margin": margin,
+    }
 
-st.subheader("Try a prediction")
+results = st.session_state["results"]
+if results is None:
+    st.info("Click **Run FEEDER-24 pipeline** to generate predictions for this data folder.")
+    st.stop()
 
-input_values = {}
-with st.form("predict_form"):
-    for feature in metadata["numeric_features"]:
-        input_values[feature] = st.number_input(feature, value=0.0)
-    for feature in metadata["categorical_features"]:
-        options = metadata["categorical_options"].get(feature, [])
-        input_values[feature] = st.selectbox(feature, options) if options else st.text_input(feature)
-    submitted = st.form_submit_button("Predict")
+sub_a, detail_a = results["sub_a"], results["detail_a"]
+sub_b, detail_b = results["sub_b"], results["detail_b"]
+sub_c, detail_c = results["sub_c"], results["detail_c"]
+margin = results["margin"]
 
-if submitted:
-    result = predict(model, metadata, input_values)
-    shown_prediction = (
-        round(result["prediction"], 2)
-        if isinstance(result["prediction"], float)
-        else result["prediction"]
-    )
-    confidence_line = (
-        f"<div style='color:#0a0612; opacity:0.75; margin-top:0.3rem;'>Model confidence: {result['confidence']:.1%}</div>"
-        if "confidence" in result
-        else ""
-    )
-    st.markdown(
-        f"""
-        <div class="result-card">
-            <div class="label">Prediction</div>
-            <div class="value">{shown_prediction}</div>
-            {confidence_line}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+st.success(f"Done — {len(sub_a)} trip-risk rows, {len(sub_b)} demand rows, {len(sub_c)} shedding decisions.")
+
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Predicted trip rate", f"{sub_a['trip_flag'].mean():.1%}")
+m2.metric("Mean forecast demand", f"{sub_b['demand_mw'].mean():.2f} MW")
+m3.metric("Shed rate", f"{sub_c['shed'].mean():.1%}")
+m4.metric("Safety margin (per station-hr)", f"{margin:.2f} MW")
+
+st.divider()
+st.subheader("Browse by station and day")
+
+stations = sorted(detail_a["grid_station"].dropna().unique())
+dates = sorted(pd.to_datetime(detail_a["date"]).dt.date.unique())
+
+fc1, fc2 = st.columns(2)
+station_filter = fc1.selectbox("Grid station", ["All"] + list(stations))
+date_filter = fc2.selectbox("Date", ["All"] + list(dates))
+
+
+def apply_filters(df):
+    out = df.copy()
+    if station_filter != "All":
+        out = out[out["grid_station"] == station_filter]
+    if date_filter != "All":
+        out = out[pd.to_datetime(out["date"]).dt.date == date_filter]
+    return out
+
+
+tab_a, tab_b, tab_c = st.tabs(["Trip risk (A)", "Demand forecast (B)", "Shedding plan (C)"])
+
+with tab_a:
+    view = apply_filters(detail_a).sort_values(["date", "block", "feeder_id"])
+    st.dataframe(view, use_container_width=True, hide_index=True)
+    if len(view):
+        st.bar_chart(view.groupby("block")["trip_flag"].mean(), x_label="Block", y_label="Predicted trip rate")
+
+with tab_b:
+    view = apply_filters(detail_b).sort_values(["date", "hour", "feeder_id"])
+    st.dataframe(view, use_container_width=True, hide_index=True)
+    if len(view):
+        st.line_chart(view.groupby("hour")["demand_mw"].mean(), x_label="Hour", y_label="Mean forecast demand (MW)")
+
+with tab_c:
+    view = apply_filters(detail_c).sort_values(["date", "hour", "feeder_id"])
+    st.dataframe(view, use_container_width=True, hide_index=True)
+    if len(view):
+        st.bar_chart(view.groupby("hour")["shed"].mean(), x_label="Hour", y_label="Fraction of feeders shed")
+
+st.divider()
+st.subheader("Download submission files")
+d1, d2, d3 = st.columns(3)
+d1.download_button("submission_a.csv", sub_a.to_csv(index=False), "submission_a.csv", "text/csv")
+d2.download_button("submission_b.csv", sub_b.to_csv(index=False), "submission_b.csv", "text/csv")
+d3.download_button("submission_c.csv", sub_c.to_csv(index=False), "submission_c.csv", "text/csv")
