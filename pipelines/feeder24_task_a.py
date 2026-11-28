@@ -102,31 +102,49 @@ train_feat["recent_mean_voltage"] = train_feat["recent_mean_voltage"].fillna(
 )
 train_feat["loading_ratio"] = train_feat["recent_mean_load"] / train_feat["capacity_mw"]
 
+# Station-level trailing trip rate — a feeder's risk is correlated with how
+# much trouble its whole grid station has been having lately (shared
+# transformers/weather/load conditions), not just its own history. Built
+# from the already leakage-safe per-feeder trips_recent, so aggregating it
+# introduces no new leakage.
+station_trailing = (
+    train_feat.groupby(["grid_station", "date"])["trips_recent"].mean()
+    .rename("station_trips_recent").reset_index()
+)
+train_feat = train_feat.merge(station_trailing, on=["grid_station", "date"], how="left")
+
+# Weather-extreme interaction — heat and wind together stress old
+# transformers more than either alone.
+train_feat["heat_wind_interaction"] = train_feat["temp_max"] * train_feat["wind_max"]
+
 print("Train feature table shape:", train_feat.shape)
 print("Missing values:\n", train_feat.isna().sum()[train_feat.isna().sum() > 0])
 
 FEATURE_COLS = [
-    "block", "complaints_24h", "trips_recent",
+    "block", "complaints_24h", "trips_recent", "station_trips_recent",
     "feeder_id", "grid_station", "category", "critical", "capacity_mw", "transformer_age_years",
     "loss_band", "priority_weight", "is_holiday", "ramadan",
     "temp_mean", "temp_max", "humidity_mean", "wind_mean", "wind_max", "rain_sum", "cloud_mean",
+    "heat_wind_interaction",
     "recent_mean_load", "recent_mean_voltage", "loading_ratio",
 ]
 NUMERIC = [
-    "complaints_24h", "trips_recent", "capacity_mw", "transformer_age_years", "priority_weight",
-    "is_holiday", "ramadan", "temp_mean", "temp_max", "humidity_mean", "wind_mean", "wind_max",
-    "rain_sum", "cloud_mean", "recent_mean_load", "recent_mean_voltage", "loading_ratio",
+    "complaints_24h", "trips_recent", "station_trips_recent", "capacity_mw", "transformer_age_years",
+    "priority_weight", "is_holiday", "ramadan", "temp_mean", "temp_max", "humidity_mean", "wind_mean",
+    "wind_max", "rain_sum", "cloud_mean", "heat_wind_interaction",
+    "recent_mean_load", "recent_mean_voltage", "loading_ratio",
 ]
 CATEGORICAL = ["block", "feeder_id", "grid_station", "category", "critical", "loss_band"]
-
-X = train_feat[FEATURE_COLS]
-y = train_feat["trip"]
 
 # ---------------------------------------------------------------------------
 # 2. TIME-BASED TRAIN / VALIDATION SPLIT — never shuffle a time series
 # ---------------------------------------------------------------------------
 cutoff = train_feat["date"].max() - pd.Timedelta(days=60)
 is_val = train_feat["date"] > cutoff
+
+X = train_feat[FEATURE_COLS]
+y = train_feat["trip"]
+
 X_train, X_val = X[~is_val], X[is_val]
 y_train, y_val = y[~is_val], y[is_val]
 print(f"\nTrain: {len(X_train)} (up to {cutoff.date()})  Validation: {len(X_val)} (after)")
@@ -151,18 +169,18 @@ preprocessor = ColumnTransformer(
 
 rf = Pipeline([("prep", preprocessor), ("clf", RandomForestClassifier(random_state=42, class_weight="balanced"))])
 rf_grid = {"clf__n_estimators": [200, 300], "clf__max_depth": [8, 12], "clf__min_samples_leaf": [2, 5]}
-rf_search = GridSearchCV(rf, rf_grid, cv=3, scoring="roc_auc", n_jobs=1)
+rf_search = GridSearchCV(rf, rf_grid, cv=3, scoring="roc_auc", n_jobs=-1)
 rf_search.fit(X_train, y_train)
 
 hgb = Pipeline([("prep", preprocessor), ("clf", HistGradientBoostingClassifier(random_state=42, class_weight="balanced"))])
 hgb_grid = {"clf__max_depth": [None, 8], "clf__learning_rate": [0.05, 0.1], "clf__max_iter": [150, 250]}
-hgb_search = GridSearchCV(hgb, hgb_grid, cv=3, scoring="roc_auc", n_jobs=1)
+hgb_search = GridSearchCV(hgb, hgb_grid, cv=3, scoring="roc_auc", n_jobs=-1)
 hgb_search.fit(X_train, y_train)
 
 ensemble = VotingClassifier(
     estimators=[("rf", rf_search.best_estimator_), ("hgb", hgb_search.best_estimator_)], voting="soft"
 )
-ensemble_cv = cross_val_score(ensemble, X_train, y_train, cv=3, scoring="roc_auc", n_jobs=1).mean()
+ensemble_cv = cross_val_score(ensemble, X_train, y_train, cv=3, scoring="roc_auc", n_jobs=-1).mean()
 ensemble.fit(X_train, y_train)
 
 candidates = [
@@ -199,7 +217,7 @@ print(f"Chosen cut-off: {best_threshold:.2f} (validation F1 {best_val_f1:.3f})")
 # ---------------------------------------------------------------------------
 # 5. EXPLAINABILITY
 # ---------------------------------------------------------------------------
-perm = permutation_importance(winner_model, X_val, y_val, scoring="roc_auc", n_repeats=5, random_state=42, n_jobs=1)
+perm = permutation_importance(winner_model, X_val, y_val, scoring="roc_auc", n_repeats=3, random_state=42, n_jobs=-1)
 top_idx = perm.importances_mean.argsort()[::-1][:8]
 top_features = [FEATURE_COLS[i] for i in top_idx]
 print("Top features:", top_features)
@@ -251,6 +269,13 @@ test_feat["recent_mean_voltage"] = test_feat["recent_mean_voltage"].fillna(
     test_feat.groupby("feeder_id")["recent_mean_voltage"].transform("mean")
 )
 test_feat["loading_ratio"] = test_feat["recent_mean_load"] / test_feat["capacity_mw"]
+
+test_station_trailing = (
+    test_feat.groupby(["grid_station", "date"])["trips_recent"].mean()
+    .rename("station_trips_recent").reset_index()
+)
+test_feat = test_feat.merge(test_station_trailing, on=["grid_station", "date"], how="left")
+test_feat["heat_wind_interaction"] = test_feat["temp_max"] * test_feat["wind_max"]
 
 missing = test_feat[FEATURE_COLS].isna().sum()
 if missing.sum() > 0:

@@ -23,7 +23,9 @@ import numpy as np
 import pandas as pd
 
 from feeder24_common import (
+    add_same_hour_lags,
     build_shedding_plan,
+    clean_meter_readings,
     shed_or_tripped_hours,
     trips_in_window,
     weather_block_features,
@@ -40,10 +42,11 @@ REQUIRED_TEST_FILES = [
 ]
 
 TASK_A_FEATURE_COLS = [
-    "block", "complaints_24h", "trips_recent",
+    "block", "complaints_24h", "trips_recent", "station_trips_recent",
     "feeder_id", "grid_station", "category", "critical", "capacity_mw", "transformer_age_years",
     "loss_band", "priority_weight", "is_holiday", "ramadan",
     "temp_mean", "temp_max", "humidity_mean", "wind_mean", "wind_max", "rain_sum", "cloud_mean",
+    "heat_wind_interaction",
     "recent_mean_load", "recent_mean_voltage", "loading_ratio",
 ]
 TASK_B_FEATURE_COLS = [
@@ -51,6 +54,7 @@ TASK_B_FEATURE_COLS = [
     "temp_c", "humidity", "wind_kmh", "rain_mm", "cloud_pct",
     "grid_station", "category", "critical", "capacity_mw", "transformer_age_years",
     "loss_band", "priority_weight", "recent_mean_load", "recent_same_hour_mean",
+    "lag_1d_same_hour", "lag_7d_same_hour",
 ]
 
 
@@ -94,8 +98,7 @@ def _clean_meter_window(data_dir, feeders):
     for window_id, grp in shedding_log.groupby("window_id"):
         for feeder, hour in shed_or_tripped_hours(grp, trip_log[trip_log.window_id == window_id]):
             bad_hours.add((window_id, feeder, hour))
-    meter["is_bad"] = meter.apply(lambda r: (r["window_id"], r["feeder_id"], r["ts"]) in bad_hours, axis=1)
-    return meter[~meter["is_bad"]].copy()
+    return clean_meter_readings(meter, feeders, bad_hours, ["window_id", "feeder_id", "ts"])
 
 
 def run_task_a(data_dir):
@@ -138,6 +141,12 @@ def run_task_a(data_dir):
         feat.groupby("feeder_id")["recent_mean_voltage"].transform("mean")
     )
     feat["loading_ratio"] = feat["recent_mean_load"] / feat["capacity_mw"]
+    station_trailing = (
+        feat.groupby(["grid_station", "date"])["trips_recent"].mean()
+        .rename("station_trips_recent").reset_index()
+    )
+    feat = feat.merge(station_trailing, on=["grid_station", "date"], how="left")
+    feat["heat_wind_interaction"] = feat["temp_max"] * feat["wind_max"]
 
     model = joblib.load(os.path.join(MODEL_A_DIR, "model.joblib"))
     with open(os.path.join(MODEL_A_DIR, "threshold.txt")) as f:
@@ -188,12 +197,13 @@ def run_task_b(data_dir):
     fallback = feat.groupby("feeder_id")["capacity_mw"].transform(lambda s: s.iloc[0]) * 0.3
     feat["recent_mean_load"] = feat["recent_mean_load"].fillna(fallback)
     feat["recent_same_hour_mean"] = feat["recent_same_hour_mean"].fillna(feat["recent_mean_load"])
+    feat = add_same_hour_lags(feat, test_clean[["window_id", "feeder_id", "ts", "load"]], ["window_id", "feeder_id"])
 
     model = joblib.load(os.path.join(MODEL_B_DIR, "model.joblib"))
     X = feat[TASK_B_FEATURE_COLS]
     pred = np.clip(model.predict(X), 0, None)  # demand can't be negative
 
-    submission = pd.DataFrame({"row_id": test_rows["row_id"], "demand_mw": pred})
+    submission = pd.DataFrame({"row_id": feat["row_id"], "demand_mw": pred})
     detail = feat[["row_id", "window_id", "feeder_id", "grid_station", "date", "hour"]].assign(demand_mw=pred)
     return submission, detail
 
@@ -207,7 +217,7 @@ def run_task_c(data_dir, task_b_detail):
         safety_margin_mw = float(f.read().strip())
 
     supply = pd.read_csv(os.path.join(data_dir, "station_supply.csv"))
-    submission = build_shedding_plan(task_b_detail, supply, feeders, safety_margin_mw)
+    submission = build_shedding_plan(task_b_detail, supply, feeders, safety_margin_mw, policy="cost_per_mw")
     detail = task_b_detail.merge(submission, on="row_id", how="left")
     # Bring the station's available_mw onto every feeder-row at that
     # (window, station, hour) — lets the app chart total demand against

@@ -135,20 +135,68 @@ def trailing_demand_features_train(
     return overall_df, hour_df
 
 
+def add_same_hour_lags(rows, clean, keys, lags=(1, 7), fallback_col="recent_same_hour_mean"):
+    """Clean load at the same hour 1 and 7 days before each row's date
+    (yesterday, and the same weekday last week). Both fall inside every test
+    window's 7-day history, so train and test get them the same way. Missing
+    (shed/tripped/faulty) hours fall back to the 7-day same-hour mean.
+
+    `keys` is ["feeder_id"] for train, ["window_id", "feeder_id"] for test.
+    """
+    base = (
+        clean.assign(date=clean["ts"].dt.normalize(), hour=clean["ts"].dt.hour)
+        .groupby(keys + ["date", "hour"], as_index=False)["load"].mean()
+    )
+    out = rows
+    for k in lags:
+        col = f"lag_{k}d_same_hour"
+        shifted = base.assign(date=base["date"] + pd.Timedelta(days=k)).rename(columns={"load": col})
+        out = out.merge(shifted, on=keys + ["date", "hour"], how="left")
+        out[col] = out[col].fillna(out[fallback_col])
+    return out
+
+
+def clean_meter_readings(meter, feeders, bad_hours, key_cols):
+    """The one meter-cleaning routine every task uses. `meter.ts` must already
+    be PKT and floored to the hour; `key_cols` ends with "ts".
+    - exact duplicate readings are dropped;
+    - readings above 2x rated capacity are kW, not MW (seven feeders sent kW
+      until a meter swap), so they are divided by 1000 instead of discarded;
+    - shed/tripped/pick-up hours are excluded, as are exact-zero readings no
+      log explains (link drops) and the pick-up hour right after them.
+    """
+    meter = meter.drop_duplicates(subset=key_cols)
+    cap = meter["feeder_id"].map(feeders.set_index("feeder_id")["capacity_mw"])
+    kw = meter["load"] > 2 * cap
+    meter.loc[kw, "load"] = meter.loc[kw, "load"] / 1000
+    meter = meter[meter["load"] <= 2 * cap]
+    zeros = meter.loc[meter["load"] < 0.05, key_cols]
+    after_zeros = zeros.assign(ts=zeros["ts"] + pd.Timedelta(hours=1))
+    extra = set(pd.concat([zeros, after_zeros]).itertuples(index=False, name=None))
+    meter = flag_bad_hours(meter, set(bad_hours) | extra, key_cols)
+    return meter[~meter["is_bad"]].copy()
+
+
+def flag_bad_hours(meter, bad_hours, key_cols):
+    """Vectorized replacement for a row-wise `(..) in bad_hours` check."""
+    bad = pd.DataFrame(list(bad_hours), columns=key_cols).drop_duplicates()
+    bad["ts"] = pd.to_datetime(bad["ts"]).astype(meter["ts"].dtype)
+    bad["is_bad"] = True
+    out = meter.merge(bad, on=key_cols, how="left")
+    out["is_bad"] = out["is_bad"].fillna(False).astype(bool)
+    return out
+
+
 def load_clean_meter_train(data_dir, feeders):
     """Shared by every task that needs clean (non-shed/tripped/sensor-fault)
     meter history — so the exact same cleaning rules apply everywhere, not a
     slightly-different copy per script."""
     meter = pd.read_csv(os.path.join(data_dir, "train/meter_readings.csv"))
     meter["ts"] = (pd.to_datetime(meter["ts"]) + pd.Timedelta(hours=5)).dt.floor("h")
-    meter = meter.merge(feeders[["feeder_id", "capacity_mw"]], on="feeder_id", how="left")
-    meter = meter[meter["load"] <= 2 * meter["capacity_mw"]].drop(columns=["capacity_mw"])
-
     shedding_log = pd.read_csv(os.path.join(data_dir, "train/shedding_log.csv"))
     trip_log = pd.read_csv(os.path.join(data_dir, "train/trip_log.csv"))
     bad_hours = shed_or_tripped_hours(shedding_log, trip_log)
-    meter["is_bad"] = meter.apply(lambda r: (r["feeder_id"], r["ts"]) in bad_hours, axis=1)
-    return meter[~meter["is_bad"]].copy()
+    return clean_meter_readings(meter, feeders, bad_hours, ["feeder_id", "ts"])
 
 
 def load_clean_meter_test_window(data_dir, feeders):
@@ -157,22 +205,45 @@ def load_clean_meter_test_window(data_dir, feeders):
     since each test window's history is independent of the others."""
     meter = pd.read_csv(os.path.join(data_dir, "test/meter_readings.csv"))
     meter["ts"] = (pd.to_datetime(meter["ts"]) + pd.Timedelta(hours=5)).dt.floor("h")
-    meter = meter.merge(feeders[["feeder_id", "capacity_mw"]], on="feeder_id", how="left")
-    meter = meter[meter["load"] <= 2 * meter["capacity_mw"]].drop(columns=["capacity_mw"])
-
     shedding_log = pd.read_csv(os.path.join(data_dir, "test/shedding_log.csv"))
     trip_log = pd.read_csv(os.path.join(data_dir, "test/trip_log.csv"))
     bad_hours = set()
     for window_id, grp in shedding_log.groupby("window_id"):
         for feeder, hour in shed_or_tripped_hours(grp, trip_log[trip_log.window_id == window_id]):
             bad_hours.add((window_id, feeder, hour))
-    meter["is_bad"] = meter.apply(lambda r: (r["window_id"], r["feeder_id"], r["ts"]) in bad_hours, axis=1)
-    return meter[~meter["is_bad"]].copy()
+    return clean_meter_readings(meter, feeders, bad_hours, ["window_id", "feeder_id", "ts"])
+
+
+def _cheapest_cut(sheddable, effective_demand, need_to_cut, true_need, shed_cost):
+    """Pick feeders to switch off so at least `need_to_cut` MW is removed at the
+    lowest replay cost. Each feeder's cost is its unserved-load charge
+    (demand x priority_weight) plus any daily/consecutive-limit charge that
+    shedding it this hour would trigger; feeders are taken cheapest-per-MW
+    first, then any that turned out unnecessary are dropped, priciest first."""
+    available_cut = sum(effective_demand[f] for f in sheddable)
+    if true_need > available_cut:
+        # The station overloads even with everything sheddable off: every feeder
+        # loses the hour regardless, so shedding would only add limit charges
+        # and pick-up surges.
+        return set()
+    ranked = sorted(sheddable, key=lambda f: shed_cost[f] / max(effective_demand[f], 1e-6))
+    chosen, cut = [], 0.0
+    for f in ranked:
+        if cut >= need_to_cut:
+            break
+        chosen.append(f)
+        cut += effective_demand[f]
+    for f in sorted(chosen, key=lambda f: shed_cost[f], reverse=True):
+        if cut - effective_demand[f] >= need_to_cut:
+            chosen.remove(f)
+            cut -= effective_demand[f]
+    return set(chosen)
 
 
 def build_shedding_plan(
     forecast, supply, feeders, safety_margin_mw,
     surge_factor=0.12, surge_cap_hours=3, daily_limit_hours=6, consecutive_limit_hours=2,
+    policy="priority", limit_penalty=15.0,
 ):
     """Shared greedy shedding-plan logic for Task C — used by both the
     training/submission script (feeder24_task_c.py) and the MVP app's
@@ -223,6 +294,18 @@ def build_shedding_plan(
 
                 if total_if_all_on <= available:
                     chosen_shed = set()
+                elif policy == "cost_per_mw":
+                    chosen_shed = _cheapest_cut(
+                        [f for f in flist if f not in critical_set], effective_demand,
+                        need_to_cut=total_if_all_on - available,
+                        true_need=total_if_all_on - safety_margin_mw - available,
+                        shed_cost={
+                            f: demand_by_feeder_hour.get((f, hour), 0.0) * priority.get(f, 1.0)
+                            + limit_penalty * (daily_off[f] >= daily_limit_hours)
+                            + limit_penalty * (consecutive_off[f] >= consecutive_limit_hours)
+                            for f in flist
+                        },
+                    )
                 else:
                     need_to_cut = total_if_all_on - available
                     sheddable = [f for f in flist if f not in critical_set]
@@ -276,6 +359,8 @@ def shed_or_tripped_hours(shedding_log_df, trip_log_df, date_format=None):
     sl["end"] = pd.to_datetime(sl["date"], format=date_format, dayfirst=True) + pd.to_timedelta(
         sl["end_time"] + ":00"
     )
+    # Events running to midnight are logged as end "00:00" on the same date.
+    sl.loc[sl["end"] <= sl["start"], "end"] += pd.Timedelta(days=1)
     for _, row in sl.iterrows():
         hour = row["start"].floor("h")
         end = row["end"]

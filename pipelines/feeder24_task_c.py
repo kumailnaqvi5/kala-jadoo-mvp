@@ -43,7 +43,7 @@ forecast["date"] = pd.to_datetime(forecast["date"])
 supply = pd.read_csv(os.path.join(DATA_DIR, "test/station_supply.csv"))
 supply["date"] = pd.to_datetime(supply["date"])
 
-submission = build_shedding_plan(forecast, supply, feeders, SAFETY_MARGIN_MW)
+submission = build_shedding_plan(forecast, supply, feeders, SAFETY_MARGIN_MW, policy="cost_per_mw")
 
 os.makedirs("submissions", exist_ok=True)
 submission.to_csv("submissions/submission_c.csv", index=False)
